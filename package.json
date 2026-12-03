@@ -1,0 +1,24 @@
+{
+  "name": "mousepeek",
+  "version": "0.1.0",
+  "description": "Bounded 3-step code navigation and symbol-diff CLI for AI coding agents — zero setup, zero dependencies.",
+  "type": "module",
+  "license": "MIT",
+  "author": "MouseCastle",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MouseCastle/mousepeek.git"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "mousepeek": "./tools/mousepeek.mjs",
+    "mpeek": "./tools/mousepeek.mjs"
+  },
+  "scripts": {
+    "export:skill": "node export/export-skill.mjs",
+    "export:antigravity": "node export/export-plugin.mjs --target antigravity",
+    "export:claude": "node export/export-plugin.mjs --target claude"
+  }
+}

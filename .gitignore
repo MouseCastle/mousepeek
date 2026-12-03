@@ -1,0 +1,10 @@
+# Exported build artifacts (generated from SSOT via export/*.mjs)
+dist/
+
+# Local transient tool state
+.mousepeek/
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+*.log
