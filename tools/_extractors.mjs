@@ -31,6 +31,133 @@ const CPP_EXTS = new Set(['.c', '.h', '.cc', '.cpp', '.cxx', '.hpp', '.hh', '.hx
 const JS_TS_EXTS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts']);
 const JVM_CS_EXTS = new Set(['.java', '.cs', '.kt', '.kts']);
 const MD_EXTS = new Set(['.md', '.markdown', '.mdx']);
+const HASH_COMMENT_EXTS = new Set(['.py', '.pyi', '.cmake']);
+
+/**
+ * Strip single-line comments, multi-line block comments (/* ... *\/ or Python triple-quoted blocks),
+ * and string literals across a full file while preserving 1:1 line count.
+ * Used by `refs --code-only` and `peek` callers/callees so multi-line doc comments never leak as code.
+ */
+export function stripCodeLines(relPath, lines) {
+  const base = path.posix.basename(relPath || '');
+  const ext = path.posix.extname(base).toLowerCase();
+  const isPython = ext === '.py' || ext === '.pyi';
+  const isHashLang = isPython || base === 'CMakeLists.txt' || HASH_COMMENT_EXTS.has(ext);
+  const isCpp = CPP_EXTS.has(ext);
+  const isRust = ext === '.rs';
+
+  const result = new Array(lines.length);
+  let inBlock = false;
+  let pyTriple = null; // '"""' | "'''" | null
+
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
+    let out = '';
+    let i = 0;
+    const n = line.length;
+
+    if (isHashLang) {
+      let quote = null;
+      while (i < n) {
+        if (pyTriple) {
+          const endIdx = line.indexOf(pyTriple, i);
+          if (endIdx === -1) {
+            i = n;
+            break;
+          }
+          i = endIdx + 3;
+          pyTriple = null;
+          out += ' ';
+          continue;
+        }
+        const ch = line[i];
+        if (quote) {
+          if (ch === '\\') { i += 2; continue; }
+          if (ch === quote) { quote = null; out += ' '; }
+          i++;
+          continue;
+        }
+        if (isPython && (ch === '"' || ch === "'") && line[i + 1] === ch && line[i + 2] === ch) {
+          pyTriple = ch + ch + ch;
+          out += ' ';
+          i += 3;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          out += ' ';
+          i++;
+          continue;
+        }
+        if (ch === '#') break;
+        out += ch;
+        i++;
+      }
+      result[li] = out;
+      continue;
+    }
+
+    // C-style comment languages (C/C++, JS/TS, Go, Rust, Java/C#/Kotlin, Protobuf)
+    let quote = null;
+    while (i < n) {
+      if (inBlock) {
+        const endIdx = line.indexOf('*/', i);
+        if (endIdx === -1) {
+          i = n;
+          break;
+        }
+        inBlock = false;
+        out += ' ';
+        i = endIdx + 2;
+        continue;
+      }
+      const ch = line[i];
+      if (quote) {
+        if (ch === '\\' && quote !== '`') { i += 2; continue; }
+        if (ch === quote) { quote = null; out += ' '; }
+        i++;
+        continue;
+      }
+      if (ch === '/' && i + 1 < n && line[i + 1] === '/') break;
+      if (ch === '/' && i + 1 < n && line[i + 1] === '*') {
+        inBlock = true;
+        out += ' ';
+        i += 2;
+        continue;
+      }
+      if (ch === '"' || ch === '`') {
+        quote = ch;
+        out += ' ';
+        i++;
+        continue;
+      }
+      if (ch === "'") {
+        // Avoid mis-parsing C++14 digit separators (1'000) or Rust lifetimes ('a, 'static) as char literals
+        if (isCpp || isRust) {
+          const isCharLit =
+            (i + 2 < n && line[i + 1] !== '\\' && line[i + 1] !== "'" && line[i + 2] === "'") ||
+            (i + 3 < n && line[i + 1] === '\\' && line[i + 3] === "'");
+          if (isCharLit) {
+            i += line[i + 1] === '\\' ? 4 : 3;
+            out += ' ';
+            continue;
+          }
+          out += ch;
+          i++;
+          continue;
+        }
+        quote = "'";
+        out += ' ';
+        i++;
+        continue;
+      }
+      out += ch;
+      i++;
+    }
+    result[li] = out;
+  }
+  return result;
+}
 
 const CONTROL_KEYWORDS = new Set([
   'if', 'else', 'for', 'while', 'switch', 'case', 'catch', 'try', 'finally',
@@ -227,40 +354,55 @@ function scanBraces(text) {
   const lineStarts = [0];
   const stack = [];
   const pairs = new Map();
+  const maskedChars = new Array(n);
 
   let i = 0;
   while (i < n) {
     const ch = src[i];
     if (ch === '\n') {
+      maskedChars[i] = '\n';
       lineStarts.push(i + 1);
       i++;
       continue;
     }
     if (ch === '/' && i + 1 < n && src[i + 1] === '/') {
       const nl = src.indexOf('\n', i + 2);
+      const stop = nl === -1 ? n : nl;
+      for (let k = i; k < stop; k++) maskedChars[k] = ' ';
       if (nl === -1) break;
+      maskedChars[nl] = '\n';
       lineStarts.push(nl + 1);
       i = nl + 1;
       continue;
     }
     if (ch === '/' && i + 1 < n && src[i + 1] === '*') {
       const end = src.indexOf('*/', i + 2);
-      if (end === -1) break;
-      let j = i + 2;
-      while (true) {
-        const nl = src.indexOf('\n', j);
-        if (nl === -1 || nl >= end) break;
-        lineStarts.push(nl + 1);
-        j = nl + 1;
+      const stop = end === -1 ? n : end + 2;
+      for (let k = i; k < stop; k++) {
+        if (src[k] === '\n') {
+          maskedChars[k] = '\n';
+          lineStarts.push(k + 1);
+        } else {
+          maskedChars[k] = ' ';
+        }
       }
-      i = end + 2;
+      if (end === -1) break;
+      i = stop;
       continue;
     }
     if (ch === '"' || ch === "'" || ch === '`') {
+      if (ch === "'" && i > 0 && /\d/.test(src[i - 1]) && i + 1 < n && /\d/.test(src[i + 1])) {
+        // C++14 digit separator like 1'000
+        maskedChars[i] = ch;
+        i++;
+        continue;
+      }
       const quote = ch;
+      maskedChars[i] = ch;
       i++;
       while (i < n) {
         const c = src[i];
+        maskedChars[i] = c;
         if (c === '\n') {
           lineStarts.push(i + 1);
           if (quote !== '`') {
@@ -268,6 +410,7 @@ function scanBraces(text) {
             break;
           }
         } else if (c === '\\' && quote !== '`') {
+          if (i + 1 < n) maskedChars[i + 1] = src[i + 1];
           i += 2;
           continue;
         } else if (c === quote) {
@@ -283,9 +426,11 @@ function scanBraces(text) {
     } else if (ch === '}' && stack.length) {
       pairs.set(stack.pop(), i);
     }
+    maskedChars[i] = ch;
     i++;
   }
-  return { src, pairs, lineStarts };
+  const codeLines = maskedChars.join('').split('\n');
+  return { src, pairs, lineStarts, codeLines };
 }
 
 function offsetToLine(lineStarts, offset) {
@@ -355,7 +500,7 @@ function activeScope(scopeStack, lineNo) {
 // ---------------------------------------------------------------------------
 
 function extractProto(text) {
-  const { src, pairs, lineStarts } = scanBraces(text);
+  const { src, pairs, lineStarts, codeLines } = scanBraces(text);
   const lines = src.split('\n');
   const symbols = [];
   const scope = [];
@@ -365,7 +510,8 @@ function extractProto(text) {
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNo = idx + 1;
     const prefix = activeScope(scope, lineNo);
-    const bm = lines[idx].match(blockRe);
+    const codeLine = codeLines[idx];
+    const bm = codeLine.match(blockRe);
     if (bm) {
       const [, kind, name] = bm;
       const endLine = findBraceEndLine(src, pairs, lineStarts, lineNo, 3) || lineNo;
@@ -373,7 +519,7 @@ function extractProto(text) {
       if (endLine > lineNo) scope.push({ end: endLine, name });
       continue;
     }
-    const rm = lines[idx].match(rpcRe);
+    const rm = codeLine.match(rpcRe);
     if (rm) {
       const name = rm[1];
       const endLine = findBraceEndLine(src, pairs, lineStarts, lineNo, 3) || lineNo;
@@ -413,7 +559,7 @@ function extractCmake(text) {
 // ---------------------------------------------------------------------------
 
 function extractGo(text) {
-  const { src, pairs, lineStarts } = scanBraces(text);
+  const { src, pairs, lineStarts, codeLines } = scanBraces(text);
   const lines = src.split('\n');
   const symbols = [];
   const typeRe = /^\s*type\s+([A-Za-z_]\w*)\s+(struct|interface|\w+)/;
@@ -421,7 +567,8 @@ function extractGo(text) {
 
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNo = idx + 1;
-    const tm = lines[idx].match(typeRe);
+    const codeLine = codeLines[idx];
+    const tm = codeLine.match(typeRe);
     if (tm) {
       const [, name, rawKind] = tm;
       const kind = rawKind === 'struct' || rawKind === 'interface' ? rawKind : 'type';
@@ -429,7 +576,7 @@ function extractGo(text) {
       symbols.push({ kind, name, qualname: name, line: lineNo, end_line: endLine, doc: leadingComment(lines, idx) });
       continue;
     }
-    const fm = lines[idx].match(funcRe);
+    const fm = codeLine.match(funcRe);
     if (fm) {
       const [, recv, name] = fm;
       const kind = recv ? 'method' : 'func';
@@ -442,7 +589,7 @@ function extractGo(text) {
 }
 
 function extractRust(text) {
-  const { src, pairs, lineStarts } = scanBraces(text);
+  const { src, pairs, lineStarts, codeLines } = scanBraces(text);
   const lines = src.split('\n');
   const symbols = [];
   const scope = [];
@@ -453,14 +600,15 @@ function extractRust(text) {
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNo = idx + 1;
     const prefix = activeScope(scope, lineNo);
-    const im = lines[idx].match(implRe);
+    const codeLine = codeLines[idx];
+    const im = codeLine.match(implRe);
     if (im) {
       const target = im[1].split('<')[0];
       const endLine = findBraceEndLine(src, pairs, lineStarts, lineNo, 4);
       if (endLine && endLine > lineNo) scope.push({ end: endLine, name: target });
       continue;
     }
-    const tm = lines[idx].match(typeRe);
+    const tm = codeLine.match(typeRe);
     if (tm) {
       const [, kind, name] = tm;
       const endLine = findBraceEndLine(src, pairs, lineStarts, lineNo, 4) || lineNo;
@@ -468,7 +616,7 @@ function extractRust(text) {
       if (kind === 'mod' && endLine > lineNo) scope.push({ end: endLine, name });
       continue;
     }
-    const fm = lines[idx].match(fnRe);
+    const fm = codeLine.match(fnRe);
     if (fm) {
       const name = fm[1];
       const endLine = findBraceEndLine(src, pairs, lineStarts, lineNo, 6) || lineNo;
@@ -479,7 +627,7 @@ function extractRust(text) {
 }
 
 function extractJsTs(text) {
-  const { src, pairs, lineStarts } = scanBraces(text);
+  const { src, pairs, lineStarts, codeLines } = scanBraces(text);
   const lines = src.split('\n');
   const symbols = [];
   const scope = [];
@@ -491,10 +639,11 @@ function extractJsTs(text) {
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNo = idx + 1;
     const prefix = activeScope(scope, lineNo);
-    const s = lines[idx].trim();
-    if (!s || s.startsWith('//') || s.startsWith('/*') || s.startsWith('*') || s.startsWith('import ')) continue;
+    const codeLine = codeLines[idx];
+    const s = codeLine.trim();
+    if (!s || s.startsWith('import ')) continue;
 
-    const tm = lines[idx].match(typeRe);
+    const tm = codeLine.match(typeRe);
     if (tm) {
       const [, kind, name] = tm;
       const endLine = findBraceEndLine(src, pairs, lineStarts, lineNo, 4) || lineNo;
@@ -502,14 +651,14 @@ function extractJsTs(text) {
       if ((kind === 'class' || kind === 'interface') && endLine > lineNo) scope.push({ end: endLine, name });
       continue;
     }
-    const fm = lines[idx].match(funcRe);
+    const fm = codeLine.match(funcRe);
     if (fm) {
       const name = fm[1];
       const endLine = findBraceEndLine(src, pairs, lineStarts, lineNo, 5) || lineNo;
       symbols.push({ kind: 'func', name, qualname: [...prefix, name].join('::'), line: lineNo, end_line: endLine, doc: leadingComment(lines, idx) });
       continue;
     }
-    const am = lines[idx].match(arrowRe);
+    const am = codeLine.match(arrowRe);
     if (am) {
       const name = am[1];
       const endLine = findBraceEndLine(src, pairs, lineStarts, lineNo, 4) || lineNo;
@@ -517,7 +666,7 @@ function extractJsTs(text) {
       continue;
     }
     if (prefix.length) {
-      const mm = lines[idx].match(methodRe);
+      const mm = codeLine.match(methodRe);
       if (mm && !CONTROL_KEYWORDS.has(mm[1])) {
         const name = mm[1];
         const endLine = findBraceEndLine(src, pairs, lineStarts, lineNo, 4) || lineNo;
@@ -549,7 +698,7 @@ function extractBalancedAngles(line, startIdx) {
 }
 
 function extractCpp(text) {
-  const { src, pairs, lineStarts } = scanBraces(text);
+  const { src, pairs, lineStarts, codeLines } = scanBraces(text);
   const lines = src.split('\n');
   const symbols = [];
   const nsScope = [];
@@ -558,7 +707,7 @@ function extractCpp(text) {
 
   const nsRe = /^\s*(?:inline\s+)?namespace\s+([A-Za-z_][\w:]*)/;
   const typeRe =
-    /^\s*(?:template\s*<[^>]*>\s*)?(?:class|struct|enum(?:\s+class|\s+struct)?|union)\s+(?:(?:[A-Z0-9_]+|__declspec\s*\([^)]*\)|\[\[[^\]]*\]\])\s+)*([A-Za-z_]\w*)\b/;
+    /^\s*(?:template\s*<[^>]*>\s*)?(?:class|struct|enum(?:\s+class|\s+struct)?|union)\s+(?:(?:[A-Z][A-Z0-9_]*|__declspec\s*\([^)]*\)|\[\[[^\]]*\]\])\s+)*?([A-Za-z_]\w*)\b(?=\s*(?:<|:|\{|final\b|[A-Z0-9_]*FINAL\b|$))/;
   const funcRe =
     /^\s*(?:(?:template\s*<[^>]*>|inline|static|virtual|explicit|constexpr|consteval|friend|extern\s*(?:"[^"]*")?|__forceinline)\s+)*(?:[\w:*&<>~,\s]+?\s+)?((?:[A-Za-z_]\w*(?:<[^;{}()<>]{1,40}>)?::)*~?[A-Za-z_]\w*|operator\s*[^\s(]+)\s*\(/;
 
@@ -566,15 +715,16 @@ function extractCpp(text) {
     const lineNo = idx + 1;
     const nsPrefix = activeScope(nsScope, lineNo);
     const typePrefix = activeScope(typeScope, lineNo);
-    const s = lines[idx].trim();
-    if (!s || s.startsWith('#') || s.startsWith('//') || s.startsWith('/*') || s.startsWith('*') ||
+    const codeLine = codeLines[idx];
+    const s = codeLine.trim();
+    if (!s || s.startsWith('#') ||
         s.startsWith('return ') || s.startsWith('using ') || s.startsWith('typedef ')) {
       continue;
     }
     if (lineNo <= funcEnd) continue;
 
-    const nm = lines[idx].match(nsRe);
-    if (nm && !lines[idx].split('{')[0].includes('=')) {
+    const nm = codeLine.match(nsRe);
+    if (nm && !codeLine.split('{')[0].includes('=')) {
       const endLine = findBraceEndLine(src, pairs, lineStarts, lineNo, 3);
       if (endLine && endLine > lineNo) {
         for (const part of nm[1].split('::')) {
@@ -584,13 +734,13 @@ function extractCpp(text) {
       continue;
     }
 
-    const tm = lines[idx].match(typeRe);
+    const tm = codeLine.match(typeRe);
     if (tm && !s.endsWith(';')) {
       const kindMatch = s.match(/\b(class|struct|enum|union)\b/);
       const kind = kindMatch ? kindMatch[1] : 'struct';
       const baseName = tm[1];
       const angleSuffix = (kind === 'class' || kind === 'struct')
-        ? extractBalancedAngles(lines[idx], tm.index + tm[0].length)
+        ? extractBalancedAngles(codeLine, tm.index + tm[0].length)
         : '';
       const name = angleSuffix ? `${baseName}${angleSuffix}` : baseName;
       const endLine = findBraceEndLine(src, pairs, lineStarts, lineNo, 4);
@@ -605,7 +755,7 @@ function extractCpp(text) {
     }
 
     if (s.includes('(') && !s.startsWith('.') && !s.startsWith('->') && !s.startsWith(':')) {
-      const fm = lines[idx].match(funcRe);
+      const fm = codeLine.match(funcRe);
       if (fm) {
         const rawName = fm[1].replace(/\s+/g, '');
         const short = rawName.split('::').pop();
@@ -613,7 +763,7 @@ function extractCpp(text) {
           continue;
         }
         const braceEnd = findBraceEndLine(src, pairs, lineStarts, lineNo, 6);
-        const isProto = braceEnd === null && (s.includes(';') || (idx + 1 < lines.length && lines[idx + 1].includes(';')));
+        const isProto = braceEnd === null && (s.includes(';') || (idx + 1 < codeLines.length && codeLines[idx + 1].includes(';')));
         if (braceEnd === null && !(isProto && typePrefix.length)) continue;
 
         let qualname;
@@ -635,7 +785,7 @@ function extractCpp(text) {
 }
 
 function extractJvmCs(text) {
-  const { src, pairs, lineStarts } = scanBraces(text);
+  const { src, pairs, lineStarts, codeLines } = scanBraces(text);
   const lines = src.split('\n');
   const symbols = [];
   const scope = [];
@@ -647,10 +797,11 @@ function extractJvmCs(text) {
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNo = idx + 1;
     const prefix = activeScope(scope, lineNo);
-    const s = lines[idx].trim();
-    if (!s || s.startsWith('//') || s.startsWith('/*') || s.startsWith('*') || s.startsWith('@') || s.startsWith('[')) continue;
+    const codeLine = codeLines[idx];
+    const s = codeLine.trim();
+    if (!s || s.startsWith('@') || s.startsWith('[')) continue;
 
-    const tm = lines[idx].match(typeRe);
+    const tm = codeLine.match(typeRe);
     if (tm) {
       const [, kind, name] = tm;
       const endLine = findBraceEndLine(src, pairs, lineStarts, lineNo, 4) || lineNo;
@@ -658,7 +809,7 @@ function extractJvmCs(text) {
       if (endLine > lineNo) scope.push({ end: endLine, name });
       continue;
     }
-    const mm = lines[idx].match(methodRe);
+    const mm = codeLine.match(methodRe);
     if (mm && !CONTROL_KEYWORDS.has(mm[1])) {
       const name = mm[1];
       const endLine = findBraceEndLine(src, pairs, lineStarts, lineNo, 5) || lineNo;
