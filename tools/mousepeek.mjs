@@ -3,12 +3,12 @@
  * mousepeek — Zero-config, deterministic bounded-step code navigation CLI.
  *
  * Commands:
- *   mousepeek find start [--root DIR] [--base|--wide] [WORD...]
- *   mousepeek find skeleton [--root DIR] [--no-inline] FILE...
- *   mousepeek find body [--root DIR] TARGET...
- *   mousepeek find limits [--root DIR]
+ *   mousepeek find start [--root DIR] [--base|--wide] [--session ID] [WORD...]
+ *   mousepeek find skeleton [--root DIR] [--session ID] [--no-inline] FILE...
+ *   mousepeek find body [--root DIR] [--session ID] TARGET...
+ *   mousepeek find limits [--root DIR] [--session ID]
  *   mousepeek peek [--root DIR] [--callers N|--no-callers] [--callees N|--no-callees] [--body-lines N] TARGET...
- *   mousepeek refs [--root DIR] [--path DIR|FILE] [--exclude SUBSTR] [--code-only] [--no-tests] [--and] [--regex|-E] [--limit N] [--substring] [-i|--ignore-case] WORD...
+ *   mousepeek refs [--root DIR] [--path|-p DIR|FILE] [--exclude|-x SUBSTR] [--code-only] [--no-tests|--product-only] [--and] [--regex|-E] [--limit N] [--substring] [-i|--ignore-case] WORD...
  *   mousepeek changed [--root DIR] [--base-ref REF]
  *
  * Design goals:
@@ -1464,7 +1464,7 @@ function usage() {
     '  mousepeek find body [--root DIR] [--session ID] TARGET...',
     '  mousepeek find limits [--root DIR] [--session ID]',
     '  mousepeek peek [--root DIR] [--callers N|--no-callers] [--callees N|--no-callees] [--body-lines N] TARGET...',
-    '  mousepeek refs [--root DIR] [--path DIR|FILE] [--exclude SUBSTR] [--code-only] [--no-tests] [--and] [--regex|-E] [--limit N] [--substring] [-i] WORD...',
+    '  mousepeek refs [--root DIR] [--path|-p DIR|FILE] [--exclude|-x SUBSTR] [--code-only] [--no-tests|--product-only] [--and] [--regex|-E] [--limit N] [--substring] [-i] WORD...',
     '  mousepeek changed [--root DIR] [--base-ref REF]'
   ].join('\n'));
 }

@@ -83,7 +83,7 @@ mousepeek/
 ├── rules/
 │   ├── 00-core.md                   # 공통 불변 원칙
 │   ├── workflows/
-│   │   ├── locate.md                # 3걸음 한정 탐색 (start → skeleton → body)
+│   │   ├── locate.md                # 3걸음 한정 탐색 (start → skeleton → peek/body)
 │   │   ├── edit-verify.md           # 수정 중 조회 · 수정 후 changed / refs 검증
 │   │   └── refactor-scope.md        # 다중 파일 클래스·모듈 경계 점검
 │   └── backends/

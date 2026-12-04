@@ -75,7 +75,7 @@ if (withRule) {
     '',
     'When locating edit targets across a codebase, refactoring multi-file boundaries, or verifying',
     'edited and removed symbols after changes, activate and follow the bundled `mousepeek` skill',
-    'to enforce 3-step bounded discovery (start -> skeleton -> body) and symbol-level verification.',
+    'to enforce 3-step bounded discovery (start -> skeleton -> peek/body) and symbol-level verification.',
     ''
   ].join('\n');
   fs.writeFileSync(path.join(rulesDir, 'AGENTS.md'), alwaysOnRule, 'utf8');

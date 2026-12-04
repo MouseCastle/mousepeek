@@ -36,7 +36,7 @@ export const PLUGIN_META = {
   },
   repository: 'https://github.com/MouseCastle/mousepeek',
   suggestedPrompts: [
-    'Locate the edit points for this task in 3 bounded steps (start -> skeleton -> body) and output a scope plan',
+    'Locate the edit points for this task in 3 bounded steps (start -> skeleton -> peek/body) and output a scope plan',
     'Inspect changed symbols against HEAD and verify callers and remaining lexical refs for edited or removed symbols',
     'Audit shared state and file boundaries before splitting this large class or module'
   ]
@@ -205,7 +205,7 @@ export function buildSkillBundle(skillDir, repoRoot = REPO_ROOT) {
  * Verify exported Skill directory integrity:
  * - Valid SKILL.md frontmatter (lowercase kebab-case name + non-empty description)
  * - Zero broken or escaping relative Markdown links across all exported .md files
- * - Syntax check on exported JS/MJS (`node --check`) and Python (`ast.parse`, zero __pycache__)
+ * - Syntax check on exported JS/MJS (`node --check`)
  * - Every workflow/backend rule in source is exported and routed in AGENTS.md / SKILL.md
  */
 export function verifySkillBundle(skillDir, repoRoot = REPO_ROOT) {

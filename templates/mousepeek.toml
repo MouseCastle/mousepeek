@@ -14,12 +14,17 @@ exclude = [
   # "third_party/**",
 ]
 
-# test로 분류할 경로 glob (start 구조 출력에서 test 전용 폴더를 파일 수로 접어 표시)
+# test로 분류할 경로 glob
+# - `find start` 구조 출력에서 test 전용 폴더를 파일 수로 접어 표시
+# - `refs --no-tests` 필터링 및 `refs`/`peek` 제품 코드 우선 정렬 기준
 test = [
   "tests/**",
   "test/**",
+  "**/tests/**",
+  "**/test/**",
   "**/__tests__/**",
   "**/*_test.*",
+  "**/test_*.*",
   "**/*.test.*",
   "**/*.spec.*",
 ]

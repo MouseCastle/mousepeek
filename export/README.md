@@ -12,6 +12,7 @@
 ```bash
 # 기본 출력 경로: dist/skill/mousepeek/
 node export/export-skill.mjs
+# 또는: npm run export:skill
 
 # 원하는 경로로 바로 내보내기
 node export/export-skill.mjs --out /path/to/skills
@@ -29,12 +30,14 @@ node export/export-skill.mjs --out /path/to/skills
 ```bash
 # Antigravity 네이티브 플러그인 (기본 출력: dist/plugin-antigravity/mousepeek/)
 node export/export-plugin.mjs --target antigravity
+# 또는: npm run export:antigravity
 
 # Antigravity 플러그인 + 상시 라우터 규칙(rules/AGENTS.md) 포함
 node export/export-plugin.mjs --target antigravity --with-rule
 
 # Claude Code 플러그인 (기본 출력: dist/plugin-claude/mousepeek/)
 node export/export-plugin.mjs --target claude
+# 또는: npm run export:claude
 
 # 지정 경로로 바로 내보내기 (예: Antigravity 전역 플러그인 폴더)
 node export/export-plugin.mjs --target antigravity --out ~/.gemini/config/plugins
