@@ -15,10 +15,10 @@ mousepeek find start [--base|--wide] <낱말1> <낱말2> ...
 mousepeek find skeleton [--no-inline] <파일1> <파일2> ...
 
 # 3걸음(권장 — 1-shot): 심볼 본문(대형 클래스는 멤버 요약) + 1홉 callees/callers + 불확실성 요약
-# `Class::method`와 `Class.method` 표기 모두 지원, 다수 심볼 배치 시 출력 예산 자동 조절
+# `Class::method`, `Class.method`, C++ 템플릿 특수화(`Class<T>::method`) 지원, 다수 심볼 배치 시 출력 예산 자동 조절
 mousepeek peek [--callers N|--no-callers] [--callees N|--no-callees] [--body-lines N] <심볼|파일::심볼> ...
 
-# 3걸음(문서 절·줄 범위): 문서 절 또는 임의 줄 범위 읽기 (항목당 160줄 상한)
+# 3걸음(문서 절·줄 범위): 문서 절 또는 임의 줄 범위 읽기 (항목당 160줄 및 출력 예산 상한)
 mousepeek find body <심볼|파일::심볼|파일#절제목|파일:시작-끝> ...
 
 # 현재 모드와 남은 걸음 확인
@@ -26,21 +26,23 @@ mousepeek find limits
 ```
 
 - `peek`은 OS 임시 폴더의 `(mtime, size)` 기반 증분 심볼 캐시를 자동 사용해 대상 저장소를 오염시키지 않고 재조회 지연을 줄입니다.
-- `peek`은 호출자 수집 시 주석·문자열 노이즈를 자동 제거하고 전체 출력을 8.5KB 이내로 제어해 도구 출력 잘림(truncation)을 방지합니다. 불확실성 요약 줄(`# summary: ...`)에 미표시 호출자나 모호 후보가 크면 필요한 심볼에 대해서만 `refs`로 확장 확인합니다.
-- 한 번에 넘긴 항목 수가 모드 상한(`base`: skeleton 10 / body 15, `wide`: skeleton 20 / body 30)을 넘거나 라운드 상한(`base` 2회 / `wide` 4회)에 도달하면 CLI가 요청을 거절합니다.
+- `peek`, `refs`, `find skeleton`, `find body` 모두 전체 출력을 8.5KB 이내로 제어해 도구 출력 잘림(truncation)을 방지합니다. 불확실성 요약 줄(`# summary: ...`)에 미표시 호출자나 모호 후보가 크면 필요한 심볼에 대해서만 `refs`로 확장 확인합니다.
+- 한 번에 넘긴 항목 수가 모드 상한(`base`: skeleton 10/2회, body 15/3회 | `wide`: skeleton 20/4회, body 30/5회)을 넘거나 라운드 상한에 도달하면 CLI가 요청을 거절합니다.
 - 거절되면 우회하지 말고 후보를 압축해 다시 호출하거나, 라운드 소진 시 지금까지 읽은 내용으로 목록을 확정합니다.
 
 ## 2. 수정 중 조회 및 사후 검증 (`edit-verify`)
 
 ```bash
-# 어휘 참조 검색 (매칭 줄마다 감싼 심볼 qualname 함께 표시, 실시간 파일 읽기)
-mousepeek refs [--limit 80] [--substring] <낱말>
+# 어휘 참조 검색 (경로 범위 지정, 다중 낱말 OR, 코드 전용 필터, 감싼 심볼 qualname 함께 표시)
+mousepeek refs [--path <디렉터리|파일>] [--code-only] [--limit 80] [--substring] [-i] <낱말1> [낱말2...]
 
 # HEAD(또는 --base-ref) 대비 추가·수정·삭제된 심볼 목록
 mousepeek changed [--base-ref HEAD]
 ```
 
-- `refs`는 캐시를 쓰지 않고 현재 파일을 실시간으로 읽으며, **제품 코드 -> 테스트 -> 문서** 순으로 감싼 심볼 qualname과 함께 출력합니다. 완전 일치 0건이면 부분 일치 후보 건수를 `--substring` 힌트로 안내합니다.
+- `refs`는 캐시를 쓰지 않고 현재 파일을 실시간으로 읽으며, **제품 코드 -> 테스트 -> 자동 생성 파일 -> 문서** 순으로 감싼 심볼 qualname과 함께 출력합니다.
+- 대형 저장소에서 대상 모듈이나 파일을 이미 알고 있다면 반드시 **`--path <디렉터리|파일>`**(반복 또는 쉼표 구분 가능)과 **`--code-only`**(주석·문서 제외)를 함께 써서 무관한 모듈 노이즈를 차단합니다.
+- 여러 키워드를 한 번에 찾을 때는 별도 호출로 쪼개지 말고 `refs --path <경로> <단어1> <단어2>`로 한 번에 OR 조회합니다. 완전 일치 0건이면 부분 일치 후보 건수를 `--substring` 힌트로 안내합니다.
 - `changed`는 `git diff`와 `git ls-files --others`를 바탕으로 작업 트리의 모든 변경 소스 파일에서 심볼 단위 차이를 계산합니다.
 
 ## 3. 선택형 프로젝트 설정 & LSP 병행

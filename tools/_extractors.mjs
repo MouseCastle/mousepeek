@@ -528,6 +528,26 @@ function extractJsTs(text) {
   return symbols;
 }
 
+function extractBalancedAngles(line, startIdx) {
+  let i = startIdx;
+  while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i++;
+  if (line[i] !== '<') return '';
+  let depth = 0;
+  for (let j = i; j < line.length; j++) {
+    const ch = line[j];
+    if (ch === ';' || ch === '{' || ch === '}') return '';
+    if (ch === '<') depth++;
+    else if (ch === '>') {
+      depth--;
+      if (depth === 0) {
+        const raw = line.slice(i, j + 1).replace(/\s+/g, ' ').replace(/<\s+/g, '<').replace(/\s+>/g, '>');
+        return raw.length <= 60 ? raw : '';
+      }
+    }
+  }
+  return '';
+}
+
 function extractCpp(text) {
   const { src, pairs, lineStarts } = scanBraces(text);
   const lines = src.split('\n');
@@ -540,7 +560,7 @@ function extractCpp(text) {
   const typeRe =
     /^\s*(?:template\s*<[^>]*>\s*)?(?:class|struct|enum(?:\s+class|\s+struct)?|union)\s+(?:(?:[A-Z0-9_]+|__declspec\s*\([^)]*\)|\[\[[^\]]*\]\])\s+)*([A-Za-z_]\w*)\b/;
   const funcRe =
-    /^\s*(?:(?:template\s*<[^>]*>|inline|static|virtual|explicit|constexpr|consteval|friend|extern\s*(?:"[^"]*")?|__forceinline)\s+)*(?:[\w:*&<>~,\s]+?\s+)?((?:[A-Za-z_]\w*::)*~?[A-Za-z_]\w*|operator\s*[^\s(]+)\s*\(/;
+    /^\s*(?:(?:template\s*<[^>]*>|inline|static|virtual|explicit|constexpr|consteval|friend|extern\s*(?:"[^"]*")?|__forceinline)\s+)*(?:[\w:*&<>~,\s]+?\s+)?((?:[A-Za-z_]\w*(?:<[^;{}()<>]{1,40}>)?::)*~?[A-Za-z_]\w*|operator\s*[^\s(]+)\s*\(/;
 
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNo = idx + 1;
@@ -568,7 +588,11 @@ function extractCpp(text) {
     if (tm && !s.endsWith(';')) {
       const kindMatch = s.match(/\b(class|struct|enum|union)\b/);
       const kind = kindMatch ? kindMatch[1] : 'struct';
-      const name = tm[1];
+      const baseName = tm[1];
+      const angleSuffix = (kind === 'class' || kind === 'struct')
+        ? extractBalancedAngles(lines[idx], tm.index + tm[0].length)
+        : '';
+      const name = angleSuffix ? `${baseName}${angleSuffix}` : baseName;
       const endLine = findBraceEndLine(src, pairs, lineStarts, lineNo, 4);
       if (endLine) {
         const qualname = [...nsPrefix, ...typePrefix, name].join('::');

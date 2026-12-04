@@ -8,13 +8,13 @@
  *   mousepeek find body [--root DIR] TARGET...
  *   mousepeek find limits [--root DIR]
  *   mousepeek peek [--root DIR] [--callers N|--no-callers] [--callees N|--no-callees] [--body-lines N] TARGET...
- *   mousepeek refs [--root DIR] [--limit N] [--substring] [-i|--ignore-case] WORD
+ *   mousepeek refs [--root DIR] [--path DIR|FILE] [--code-only] [--limit N] [--substring] [-i|--ignore-case] WORD...
  *   mousepeek changed [--root DIR] [--base-ref REF]
  *
  * Design goals:
  *   - Zero external dependencies (Node.js 18+ built-ins only)
  *   - Zero pollution of target repositories (find state & symbol cache live in OS temp dir)
- *   - Budget-driven output compression (`start` tree cap, `skeleton` short-file inline, `peek` 1-hop packet)
+ *   - Budget-driven output compression (`start` tree cap, `skeleton` short-file inline, `peek`/`refs`/`body` char cap)
  *   - Live-reads files for `refs`, `peek` callers, and `changed` so answers are never stale
  */
 import crypto from 'crypto';
@@ -31,8 +31,8 @@ import {
 } from './_extractors.mjs';
 
 const MODES = {
-  base: { skeleton: 10, body: 15, rounds: 2 },
-  wide: { skeleton: 20, body: 30, rounds: 4 }
+  base: { skeleton: 10, body: 15, skeletonRounds: 2, bodyRounds: 3 },
+  wide: { skeleton: 20, body: 30, skeletonRounds: 4, bodyRounds: 5 }
 };
 const WORD_FILES = 20;
 const LISTED_DOCS = 30;
@@ -41,7 +41,10 @@ const INLINE_SHORT_LINES = 80;    // Inline short files directly in skeleton to 
 const TREE_CHAR_BUDGET = 4800;    // Auto-switch to depth-2 adaptive tree above this character budget
 const MAX_PEEK_TARGETS = 15;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const CACHE_SCHEMA_VERSION = 2;
+const CACHE_SCHEMA_VERSION = 3;
+const OUTPUT_MAX_CHARS = 8500;    // Hard stdout budget so batched/verbose outputs stay under host truncation
+
+const GENERATED_FILE_RE = /(?:^|\/)(?:.*\.(?:pb|generated|gen|g|min)\.[^/]+|.*(?:_generated|_pb2)\.[^/]+)$/i;
 
 const DEFAULT_EXCLUDE_DIRS = new Set([
   '.git', '.hg', '.svn', '.vs', '.idea', '.vscode', '.mousepeek',
@@ -58,7 +61,7 @@ const TOP_LEVEL_EXCLUDE_DIRS = new Set([
 const CLASS_OUTLINE_THRESHOLD = 60;
 const CLASS_OUTLINE_HEAD_LINES = 24;
 const CLASS_OUTLINE_MAX_MEMBERS = 30;
-const PEEK_MAX_CHARS = 8500;      // Hard stdout budget so batched/verbose `peek` never hits ~10KB host truncation
+const PEEK_MAX_CHARS = OUTPUT_MAX_CHARS;
 
 const DEFAULT_TEST_GLOBS = [
   'tests/**', 'test/**', '**/tests/**', '**/test/**', '**/__tests__/**',
@@ -327,6 +330,11 @@ function loadSymbolIndex(root, files) {
     for (const sym of syms) {
       if (!byName.has(sym.name)) byName.set(sym.name, []);
       byName.get(sym.name).push({ rel, sym });
+      const baseName = sym.name.includes('<') ? sym.name.split('<')[0] : null;
+      if (baseName && baseName !== sym.name) {
+        if (!byName.has(baseName)) byName.set(baseName, []);
+        byName.get(baseName).push({ rel, sym });
+      }
     }
   }
 
@@ -347,12 +355,13 @@ function consumeStep(root, step, items, session = 'default') {
   if (!state) return '먼저 `mousepeek find start <낱말>...`로 찾기를 시작하세요.';
   const mode = state.mode;
   const limit = MODES[mode];
+  const maxRounds = step === 'skeleton' ? limit.skeletonRounds : limit.bodyRounds;
   if (!items.length) return `${step}에 넘길 대상이 없습니다.`;
   if (items.length > limit[step]) {
     return `${step}는 한 번에 ${limit[step]}개까지입니다(${mode} 모드). 받은 것은 ${items.length}개입니다. 후보를 좁혀 다시 호출하세요.`;
   }
-  if (state[step] >= limit.rounds) {
-    return `${step}는 이번 찾기에서 ${limit.rounds}번까지입니다(${mode} 모드). 이미 ${state[step]}번 불렀습니다. 지금까지 읽은 근거로 목록을 확정하세요.`;
+  if (state[step] >= maxRounds) {
+    return `${step}는 이번 찾기에서 ${maxRounds}번까지입니다(${mode} 모드). 이미 ${state[step]}번 불렀습니다. 지금까지 읽은 근거로 목록을 확정하세요.`;
   }
   state[step] += 1;
   saveState(root, state, session);
@@ -427,7 +436,7 @@ function cmdFindStart(root, cfg, words, modeOverride, session = 'default') {
 
   saveState(root, { mode, skeleton: 0, body: 0 }, session);
   const limit = MODES[mode];
-  console.log(`# mousepeek find start · ${mode} 모드 (skeleton ${limit.skeleton}개, body ${limit.body}개, 각 ${limit.rounds}회)\n`);
+  console.log(`# mousepeek find start · ${mode} 모드 (skeleton ${limit.skeleton}개/${limit.skeletonRounds}회, body ${limit.body}개/${limit.bodyRounds}회)\n`);
 
   const every = collectFiles(root, cfg);
   const testGlobs = cfg.classify.test;
@@ -514,47 +523,75 @@ function cmdFindStart(root, cfg, words, modeOverride, session = 'default') {
 // find skeleton (auto-inlines short files <= 80 lines to avoid wasted body turn)
 // ---------------------------------------------------------------------------
 
-function printBodyLines(firstLine, lines, rel, maxLines = BODY_LINES) {
-  const cap = Math.max(1, maxLines);
-  const shown = lines.slice(0, cap);
-  for (let i = 0; i < shown.length; i++) {
-    console.log(`${String(firstLine + i).padStart(5)}  ${shown[i]}`);
+function emitBudgetedBody(firstLine, lines, rel, charBudget, maxLines = BODY_LINES) {
+  const formatted = formatBodyLines(firstLine, lines, rel, maxLines);
+  const out = [];
+  let used = 0;
+  let trimmedAt = -1;
+  for (let i = 0; i < formatted.length; i++) {
+    if (used + formatted[i].length + 1 > charBudget && i >= 6) {
+      trimmedAt = i;
+      break;
+    }
+    out.push(formatted[i]);
+    used += formatted[i].length + 1;
   }
-  if (lines.length > cap) {
-    const nextStart = firstLine + cap;
-    const nextEnd = firstLine + lines.length - 1;
-    console.log(`  … ${lines.length - cap}줄 더 있음. 이어서 보려면: body ${rel}:${nextStart}-${nextEnd}`);
+  if (trimmedAt !== -1) {
+    const nextLineNo = firstLine + trimmedAt;
+    const endLineNo = firstLine + lines.length - 1;
+    out.push(`  … (출력 예산으로 본문 축약, 이어서 보려면: body ${rel}:${nextLineNo}-${endLineNo})`);
   }
+  return out;
 }
 
 function cmdFindSkeleton(root, files, { noInline = false, session = 'default' } = {}) {
   const refused = consumeStep(root, 'skeleton', files, session);
   if (refused) die(refused);
 
-  for (const rawRel of files) {
+  let remainingBudget = OUTPUT_MAX_CHARS;
+
+  for (let fi = 0; fi < files.length; fi++) {
+    const rawRel = files[fi];
+    const filesLeft = files.length - fi;
+    const fileBudget = Math.max(900, Math.floor(remainingBudget / filesLeft));
     const rel = rawRel.replace(/\\/g, '/').replace(/^\.\//, '');
     const text = readText(root, rel);
+    const outLines = [];
     if (text === null) {
-      console.log(`\n## ${rel}\n  (파일을 읽지 못했습니다)`);
-      continue;
+      outLines.push(`\n## ${rel}\n  (파일을 읽지 못했습니다)`);
+    } else {
+      const lines = text.split(/\r?\n/);
+      if (!noInline && lines.length <= INLINE_SHORT_LINES) {
+        outLines.push(`\n## ${rel}  (짧은 파일 ${lines.length}줄 — 본문 바로 표시)`);
+        outLines.push(...emitBudgetedBody(1, lines, rel, Math.max(600, fileBudget - 80)));
+      } else {
+        outLines.push(`\n## ${rel}  (${lines.length}줄)`);
+        const symbols = extractSymbols(rel, text);
+        if (!symbols.length) {
+          outLines.push(`  (추출된 선언 없음 · 본문은 \`body ${rel}:1-${Math.min(lines.length, BODY_LINES)}\`)`);
+        } else {
+          let used = outLines[0].length + 1;
+          let shown = 0;
+          for (const sym of symbols) {
+            const span = sym.end_line > sym.line ? `${sym.line}-${sym.end_line}` : String(sym.line);
+            const note = sym.doc ? `  — ${sym.doc}` : '';
+            const row = `  ${span.padStart(11)}  ${sym.kind.padEnd(9)} ${sym.qualname}${note}`;
+            if (used + row.length + 1 > fileBudget - 140 && shown >= 8) break;
+            outLines.push(row);
+            used += row.length + 1;
+            shown++;
+          }
+          if (shown < symbols.length) {
+            outLines.push(
+              `  … (+${symbols.length - shown}개 심볼 출력 예산으로 생략 | 좁혀 보기: refs --path ${rel} <키워드> 또는 peek ${rel}::<심볼>)`
+            );
+          }
+        }
+      }
     }
-    const lines = text.split(/\r?\n/);
-    if (!noInline && lines.length <= INLINE_SHORT_LINES) {
-      console.log(`\n## ${rel}  (짧은 파일 ${lines.length}줄 — 본문 바로 표시)`);
-      printBodyLines(1, lines, rel);
-      continue;
-    }
-    console.log(`\n## ${rel}  (${lines.length}줄)`);
-    const symbols = extractSymbols(rel, text);
-    if (!symbols.length) {
-      console.log(`  (추출된 선언 없음 · 본문은 \`body ${rel}:1-${Math.min(lines.length, BODY_LINES)}\`)`);
-      continue;
-    }
-    for (const sym of symbols) {
-      const span = sym.end_line > sym.line ? `${sym.line}-${sym.end_line}` : String(sym.line);
-      const note = sym.doc ? `  — ${sym.doc}` : '';
-      console.log(`  ${span.padStart(11)}  ${sym.kind.padEnd(9)} ${sym.qualname}${note}`);
-    }
+    const block = outLines.join('\n');
+    console.log(block);
+    remainingBudget = Math.max(0, remainingBudget - block.length - 1);
   }
 }
 
@@ -572,12 +609,26 @@ function normalizeSymQuery(query) {
     .replace(/:{3,}/g, '::');
 }
 
+function stripTemplateArgs(symStr) {
+  return symStr.replace(/<[^<>]*>/g, '');
+}
+
 function matchSymbolRank(sym, query) {
   if (sym.qualname === query) return 1;
   if (sym.qualname.endsWith(`::${query}`)) return 2;
   if (sym.name === query) return 3;
-  if (sym.qualname.toLowerCase() === query.toLowerCase()) return 4;
-  if (sym.name.toLowerCase() === query.toLowerCase()) return 5;
+  const qLower = query.toLowerCase();
+  if (sym.qualname.toLowerCase() === qLower) return 4;
+  if (sym.name.toLowerCase() === qLower) return 5;
+  // Base-name match for C++ template specializations (e.g., query `RGB2Gray` matches `RGB2Gray<float>`)
+  if (!query.includes('<') && sym.qualname.includes('<')) {
+    const baseQual = stripTemplateArgs(sym.qualname);
+    const baseName = stripTemplateArgs(sym.name);
+    if (baseQual === query) return 2.5;
+    if (baseQual.endsWith(`::${query}`)) return 2.7;
+    if (baseName === query) return 3.5;
+    if (baseName.toLowerCase() === qLower) return 5.5;
+  }
   return 0;
 }
 
@@ -603,10 +654,14 @@ function resolveSymbolTargets(root, item, symIndex) {
   // Repo-wide symbol lookup using symbol index
   const query = normalizeSymQuery(item);
   const shortLower = query.split('::').pop().toLowerCase();
+  const shortBaseLower = stripTemplateArgs(shortLower);
+  const qLower = query.toLowerCase();
   const matches = [];
   for (const [rel, entry] of Object.entries(symIndex.files)) {
     for (const sym of entry.syms) {
-      if (sym.name.toLowerCase() !== shortLower && sym.qualname.toLowerCase() !== query.toLowerCase()) continue;
+      const symNameLower = sym.name.toLowerCase();
+      const symBaseLower = stripTemplateArgs(symNameLower);
+      if (symNameLower !== shortLower && symBaseLower !== shortBaseLower && sym.qualname.toLowerCase() !== qLower) continue;
       const rank = matchSymbolRank(sym, query);
       if (rank > 0) matches.push({ rank, rel, sym });
     }
@@ -630,25 +685,35 @@ function cmdFindBody(root, cfg, targets, { session = 'default' } = {}) {
     return symIndex;
   };
 
-  for (const item of targets) {
+  let remainingBudget = OUTPUT_MAX_CHARS;
+
+  for (let ti = 0; ti < targets.length; ti++) {
+    const item = targets[ti];
+    const targetsLeft = targets.length - ti;
+    const targetBudget = Math.max(900, Math.floor(remainingBudget / targetsLeft));
+    const outLines = [];
+
     // 1) Markdown section: file#Heading
     const hashIdx = item.indexOf('#');
     if (hashIdx > 0) {
       const rel = item.slice(0, hashIdx).replace(/\\/g, '/').replace(/^\.\//, '');
       const heading = item.slice(hashIdx + 1);
-      console.log(`\n## ${rel}#${heading}`);
+      outLines.push(`\n## ${rel}#${heading}`);
       const text = readText(root, rel);
       if (text === null) {
-        console.log('  (파일을 읽지 못했습니다)');
-        continue;
+        outLines.push('  (파일을 읽지 못했습니다)');
+      } else {
+        const found = findMarkdownSection(text, heading);
+        if (!found) {
+          outLines.push('  (해당 절을 찾지 못했습니다)');
+        } else {
+          outLines.push(`  [${found.title}] ${rel}:${found.start}-${found.end}`);
+          outLines.push(...emitBudgetedBody(found.start, text.split(/\r?\n/).slice(found.start - 1, found.end), rel, Math.max(600, targetBudget - 100)));
+        }
       }
-      const found = findMarkdownSection(text, heading);
-      if (!found) {
-        console.log('  (해당 절을 찾지 못했습니다)');
-        continue;
-      }
-      console.log(`  [${found.title}] ${rel}:${found.start}-${found.end}`);
-      printBodyLines(found.start, text.split(/\r?\n/).slice(found.start - 1, found.end), rel);
+      const block = outLines.join('\n');
+      console.log(block);
+      remainingBudget = Math.max(0, remainingBudget - block.length - 1);
       continue;
     }
 
@@ -658,31 +723,43 @@ function cmdFindBody(root, cfg, targets, { session = 'default' } = {}) {
       const rel = spanM[1].replace(/\\/g, '/').replace(/^\.\//, '');
       const a = Math.max(1, Number(spanM[2]));
       const b = Number(spanM[3]);
-      console.log(`\n## ${rel}:${a}-${b}`);
+      outLines.push(`\n## ${rel}:${a}-${b}`);
       const text = readText(root, rel);
       if (text === null) {
-        console.log('  (파일을 읽지 못했습니다)');
-        continue;
+        outLines.push('  (파일을 읽지 못했습니다)');
+      } else {
+        outLines.push(...emitBudgetedBody(a, text.split(/\r?\n/).slice(a - 1, b), rel, Math.max(600, targetBudget - 80)));
       }
-      printBodyLines(a, text.split(/\r?\n/).slice(a - 1, b), rel);
+      const block = outLines.join('\n');
+      console.log(block);
+      remainingBudget = Math.max(0, remainingBudget - block.length - 1);
       continue;
     }
 
     // 3) File-qualified or repo-wide symbol
     const { label, matches } = resolveSymbolTargets(root, item, ensureIndex());
     if (!matches.length) {
-      console.log(`\n## ${label}\n  (저장소에서 심볼을 찾지 못했습니다. \`refs\`로 어휘 확인을 권장합니다)`);
-      continue;
+      outLines.push(`\n## ${label}\n  (저장소에서 심볼을 찾지 못했습니다. \`refs\`로 어휘 확인을 권장합니다)`);
+    } else {
+      const picked = matches.slice(0, 4);
+      let subRemaining = targetBudget;
+      for (let mi = 0; mi < picked.length; mi++) {
+        const { rel, sym } = picked[mi];
+        const text = readText(root, rel);
+        if (text === null) continue;
+        const subBudget = Math.max(500, Math.floor(subRemaining / (picked.length - mi)));
+        const hdr = `\n## ${sym.qualname}  ${rel}:${sym.line}-${sym.end_line}  [${sym.kind}]`;
+        const bodyRows = emitBudgetedBody(sym.line, text.split(/\r?\n/).slice(sym.line - 1, sym.end_line), rel, Math.max(400, subBudget - hdr.length - 20));
+        outLines.push(hdr, ...bodyRows);
+        subRemaining = Math.max(0, subRemaining - hdr.length - bodyRows.reduce((acc, r) => acc + r.length + 1, 0));
+      }
+      if (matches.length > 4) {
+        outLines.push(`\n  … 동일 이름 후보 ${matches.length - 4}개 더 있음 (\`파일::심볼\`로 좁혀 조회 가능)`);
+      }
     }
-    for (const { rel, sym } of matches.slice(0, 4)) {
-      const text = readText(root, rel);
-      if (text === null) continue;
-      console.log(`\n## ${sym.qualname}  ${rel}:${sym.line}-${sym.end_line}  [${sym.kind}]`);
-      printBodyLines(sym.line, text.split(/\r?\n/).slice(sym.line - 1, sym.end_line), rel);
-    }
-    if (matches.length > 4) {
-      console.log(`\n  … 동일 이름 후보 ${matches.length - 4}개 더 있음 (\`파일::심볼\`로 좁혀 조회 가능)`);
-    }
+    const block = outLines.join('\n');
+    console.log(block);
+    remainingBudget = Math.max(0, remainingBudget - block.length - 1);
   }
 }
 
@@ -690,9 +767,9 @@ function cmdFindLimits(root, cfg, { session = 'default' } = {}) {
   const state = loadState(root, session);
   const mode = state ? state.mode : cfg.find.mode;
   const limit = MODES[mode];
-  console.log(`${mode} 모드: skeleton 한 번에 ${limit.skeleton}개, body 한 번에 ${limit.body}개, 각 ${limit.rounds}회까지`);
+  console.log(`${mode} 모드: skeleton 한 번에 ${limit.skeleton}개(${limit.skeletonRounds}회), body 한 번에 ${limit.body}개(${limit.bodyRounds}회)까지`);
   if (state) {
-    console.log(`이번 찾기 사용량: skeleton ${state.skeleton}/${limit.rounds}회, body ${state.body}/${limit.rounds}회`);
+    console.log(`이번 찾기 사용량: skeleton ${state.skeleton}/${limit.skeletonRounds}회, body ${state.body}/${limit.bodyRounds}회`);
   } else {
     console.log('아직 찾기를 시작하지 않았습니다 (`mousepeek find start <낱말>...`)');
   }
@@ -1016,7 +1093,7 @@ function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bod
     if (rankedMatches.length > shownCount) {
       const shownSet = new Set(declPeer ? [...picked, declPeer] : picked);
       const rest = rankedMatches.filter(m => !shownSet.has(m));
-      const others = rest.slice(0, 4).map(m => `${m.rel}::${m.sym.qualname}`).join(', ');
+      const others = rest.slice(0, 6).map(m => `${m.rel}::${m.sym.qualname}`).join(', ');
       pushLine(`\n  … 동일 이름 정의 ${rest.length}개 더 있음: ${others}`);
     }
 
@@ -1027,76 +1104,164 @@ function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bod
 }
 
 // ---------------------------------------------------------------------------
-// refs (symbol-aware lexical search, always live-read, product-first ordering)
+// refs (symbol-aware lexical search, live-read, path-scoped, multi-word OR, budgeted)
 // ---------------------------------------------------------------------------
 
-function cmdRefs(root, cfg, word, { limit, substring, ignoreCase }) {
-  const flags = ignoreCase ? 'i' : '';
-  const pattern = new RegExp(substring ? escapeRegExp(word) : `\\b${escapeRegExp(word)}\\b`, flags);
-  const testGlobs = cfg.classify.test;
-  const every = collectFiles(root, cfg);
+function normalizePathFilter(raw) {
+  return raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+}
 
-  // Order files product code -> test code -> non-code docs so tests/docs never crowd out product hits
+function buildRefsRegex(words, { substring, ignoreCase }) {
+  const parts = words.map(w => {
+    const esc = escapeRegExp(w);
+    if (substring) return esc;
+    const startWord = /^\w/.test(w) ? '\\b' : '';
+    const endWord = /\w$/.test(w) ? '\\b' : '';
+    return `${startWord}${esc}${endWord}`;
+  });
+  return new RegExp(parts.length === 1 ? parts[0] : `(?:${parts.join('|')})`, ignoreCase ? 'i' : '');
+}
+
+function cmdRefs(root, cfg, rawArgs, { limit, substring, ignoreCase, paths = [], codeOnly = false }) {
+  const effectivePaths = [];
+  for (const p of paths) {
+    for (const seg of String(p).split(',')) {
+      const norm = normalizePathFilter(seg.trim());
+      if (norm) effectivePaths.push(norm);
+    }
+  }
+
+  // Separate trailing/explicit path args when caller passes a path positionally alongside query words
+  const words = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i];
+    const norm = normalizePathFilter(arg);
+    const looksLikePath = norm.includes('/') || /\.[A-Za-z0-9]{1,6}$/.test(norm);
+    if (rawArgs.length >= 2 && looksLikePath && fs.existsSync(path.join(root, norm))) {
+      effectivePaths.push(norm);
+    } else {
+      words.push(arg);
+    }
+  }
+  if (!words.length) die('refs에 찾을 낱말을 넘겨주세요.');
+
+  const uniqueWords = [...new Set(words)].slice(0, 12);
+  const pattern = buildRefsRegex(uniqueWords, { substring, ignoreCase });
+  const testGlobs = cfg.classify.test;
+  let every = collectFiles(root, cfg);
+
+  if (effectivePaths.length) {
+    every = every.filter(rel =>
+      effectivePaths.some(p => rel === p || rel.startsWith(`${p}/`))
+    );
+    if (!every.length) {
+      console.log(`# refs '${uniqueWords.join(' | ')}' [path: ${effectivePaths.join(', ')}]: 지정한 경로에 일치하는 파일이 없습니다.`);
+      return;
+    }
+  }
+
+  // Order files: product -> test -> auto-generated -> non-code docs
   const prodFiles = [];
   const testFiles = [];
+  const genFiles = [];
   const docFiles = [];
   for (const rel of every) {
-    if (!isCodeFile(rel)) docFiles.push(rel);
-    else if (matchGlobs(rel, testGlobs)) testFiles.push(rel);
-    else prodFiles.push(rel);
+    if (!isCodeFile(rel)) {
+      if (!codeOnly) docFiles.push(rel);
+    } else if (GENERATED_FILE_RE.test(rel)) {
+      genFiles.push(rel);
+    } else if (matchGlobs(rel, testGlobs)) {
+      testFiles.push(rel);
+    } else {
+      prodFiles.push(rel);
+    }
   }
-  const ordered = [...prodFiles, ...testFiles, ...docFiles];
+  const ordered = [...prodFiles, ...testFiles, ...genFiles, ...docFiles];
 
   let totalHits = 0;
   let matchedFiles = 0;
   let printed = 0;
-  let truncated = false;
+  let truncatedByLimit = false;
+  let truncatedByBudget = false;
+  let usedChars = 0;
+  const charBudget = OUTPUT_MAX_CHARS - 380;
+  const dirCounts = new Map();
 
-  const wordLower = word.toLowerCase();
+  const wordsLower = uniqueWords.map(w => w.toLowerCase()).filter(w => w.length >= 2);
   let subHits = 0;
   const subFiles = [];
 
   for (const rel of ordered) {
     const text = readText(root, rel);
     if (text === null) continue;
+    const isCode = isCodeFile(rel);
     const lines = text.split(/\r?\n/);
     const hitLines = [];
     for (let i = 0; i < lines.length; i++) {
-      if (pattern.test(lines[i])) hitLines.push([i + 1, lines[i]]);
+      const targetLine = codeOnly && isCode ? stripCodeNoise(lines[i]) : lines[i];
+      if (targetLine && pattern.test(targetLine)) hitLines.push([i + 1, lines[i]]);
     }
     if (!hitLines.length) {
-      if (totalHits === 0 && !substring && wordLower.length >= 2 && text.toLowerCase().includes(wordLower)) {
-        let count = 0;
-        for (const ln of lines) {
-          if (ln.toLowerCase().includes(wordLower)) count++;
-        }
-        if (count > 0) {
-          subHits += count;
-          subFiles.push(rel);
+      if (totalHits === 0 && !substring && wordsLower.length) {
+        const lowerText = text.toLowerCase();
+        if (wordsLower.some(w => lowerText.includes(w))) {
+          let count = 0;
+          for (const ln of lines) {
+            const ll = ln.toLowerCase();
+            if (wordsLower.some(w => ll.includes(w))) count++;
+          }
+          if (count > 0) {
+            subHits += count;
+            subFiles.push(rel);
+          }
         }
       }
       continue;
     }
     matchedFiles++;
     totalHits += hitLines.length;
-    if (truncated) continue;
+    const dir = path.posix.dirname(rel);
+    dirCounts.set(dir, (dirCounts.get(dir) || 0) + hitLines.length);
+    if (truncatedByLimit || truncatedByBudget) continue;
 
     const symbols = extractSymbols(rel, text);
     for (const [lineNo, ln] of hitLines) {
       if (printed >= limit) {
-        truncated = true;
+        truncatedByLimit = true;
         break;
       }
       const owner = enclosingSymbol(symbols, lineNo) || '(top-level)';
       let snippet = ln.trim();
       if (snippet.length > 120) snippet = `${snippet.slice(0, 119)}…`;
-      console.log(`${rel}:${lineNo}  [${owner}]  ${snippet}`);
+      const row = `${rel}:${lineNo}  [${owner}]  ${snippet}`;
+      if (usedChars + row.length + 1 > charBudget && printed >= 10) {
+        truncatedByBudget = true;
+        break;
+      }
+      console.log(row);
+      usedChars += row.length + 1;
       printed++;
     }
   }
 
-  const note = truncated ? ` | 상위 ${limit}줄만 표시 (--limit로 조절)` : '';
-  console.log(`\n# refs '${word}': ${totalHits}줄 (${matchedFiles}개 파일)${note}`);
+  const label = uniqueWords.join(' | ');
+  const meta = [];
+  if (effectivePaths.length) meta.push(`path: ${effectivePaths.join(', ')}`);
+  if (codeOnly) meta.push('code-only');
+  const metaStr = meta.length ? ` [${meta.join(', ')}]` : '';
+  let note = '';
+  if (truncatedByBudget) note = ` | 출력 예산(${OUTPUT_MAX_CHARS}자)으로 상위 ${printed}줄만 표시 (--path로 좁히기 권장)`;
+  else if (truncatedByLimit) note = ` | 상위 ${limit}줄만 표시 (--limit 또는 --path로 조절)`;
+
+  console.log(`\n# refs '${label}'${metaStr}: ${totalHits}줄 (${matchedFiles}개 파일)${note}`);
+  if ((truncatedByBudget || truncatedByLimit) && !effectivePaths.length && matchedFiles >= 4) {
+    const topDirs = [...dirCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 5)
+      .map(([d, n]) => `${d}(${n})`)
+      .join(', ');
+    console.log(`# 디렉터리 분포 (상위 5): ${topDirs} -> --path <경로>로 좁히기 권장`);
+  }
   if (totalHits === 0 && !substring && subHits > 0) {
     const sample = subFiles.slice(0, 4).join(', ');
     const more = subFiles.length > 4 ? ` 외 ${subFiles.length - 4}` : '';
@@ -1209,7 +1374,7 @@ function usage() {
     '  mousepeek find body [--root DIR] [--session ID] TARGET...',
     '  mousepeek find limits [--root DIR] [--session ID]',
     '  mousepeek peek [--root DIR] [--callers N|--no-callers] [--callees N|--no-callees] [--body-lines N] TARGET...',
-    '  mousepeek refs [--root DIR] [--limit N] [--substring] [-i] WORD',
+    '  mousepeek refs [--root DIR] [--path DIR|FILE] [--code-only] [--limit N] [--substring] [-i] WORD...',
     '  mousepeek changed [--root DIR] [--base-ref REF]'
   ].join('\n'));
 }
@@ -1231,6 +1396,8 @@ function parseCli(argv) {
     noInline: false,
     substring: false,
     ignoreCase: false,
+    codeOnly: false,
+    paths: [],
     baseRef: 'HEAD',
     help: false
   };
@@ -1251,6 +1418,8 @@ function parseCli(argv) {
     else if (a === '--no-inline') opts.noInline = true;
     else if (a === '--substring') opts.substring = true;
     else if (a === '-i' || a === '--ignore-case') opts.ignoreCase = true;
+    else if (a === '--code-only') opts.codeOnly = true;
+    else if ((a === '--path' || a === '-p') && i + 1 < argv.length) opts.paths.push(argv[++i]);
     else if (a === '--base-ref' && i + 1 < argv.length) opts.baseRef = argv[++i];
     else if (a.startsWith('-')) die(`알 수 없는 옵션: ${a}`);
     else pos.push(a);
@@ -1286,7 +1455,7 @@ function main() {
     cmdPeek(root, cfg, rest, opts);
   } else if (cmd === 'refs') {
     if (!rest.length) die('refs에 찾을 낱말을 넘겨주세요.');
-    cmdRefs(root, cfg, rest[0], opts);
+    cmdRefs(root, cfg, rest, opts);
   } else if (cmd === 'changed') {
     cmdChanged(root, cfg, opts.baseRef);
   } else {

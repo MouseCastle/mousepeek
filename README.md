@@ -39,8 +39,8 @@ node tools/mousepeek.mjs find skeleton --root /path/to/repo src/auth/session.py 
 # 3걸음(1-shot): 심볼 본문(160줄 캡) + 1홉 callees/callers 1줄 요약 + 불확실성 카운트
 node tools/mousepeek.mjs peek --root /path/to/repo SessionManager::refresh
 
-# 어휘 참조 검색 (매칭 줄마다 감싸고 있는 심볼 이름 함께 표시)
-node tools/mousepeek.mjs refs --root /path/to/repo refresh_token
+# 어휘 참조 검색 (경로 한정, 다중 낱말 OR, 코드 전용 필터, 감싼 심볼 이름 함께 표시)
+node tools/mousepeek.mjs refs --root /path/to/repo --path src/auth --code-only refresh_token revoke_token
 
 # 작업 완료 후: HEAD 대비 추가·수정·삭제된 심볼 요약
 node tools/mousepeek.mjs changed --root /path/to/repo
