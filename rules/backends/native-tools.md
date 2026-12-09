@@ -1,22 +1,22 @@
-# Backend: 기본 도구 병렬 배칭 (`native-tools`)
+# Backend: Native Tool Batching (`native-tools`)
 
-`mousepeek` CLI가 설치되지 않았거나 사용할 수 없는 환경에서도, 에이전트의 기본 도구(`grep`/`ripgrep`, `find`/`glob`, `read_file`, `git diff`)만으로 **동일한 3걸음·예산·토큰 절약 효과**를 내기 위한 실행 매핑입니다.
+Fallback execution mapping when the `mousepeek` CLI is unavailable, achieving the same bounded 3-step and token-saving discipline with built-in tools (`grep`/`ripgrep`, `find`/`glob`, `read_file`, `git diff`).
 
-## 1. 3걸음 매핑 (CLI 없이 동일 프로토콜 수행)
+## 1. Three-Step Mapping (Without CLI)
 
-| 걸음 | 목표 | 기본 도구 실행 방법 (한 턴에 병렬 호출) |
+| Step | Goal | Native Tool Execution (Batch in 1 Turn) |
 | :--- | :--- | :--- |
-| **1. `start`** | 저장소 구조 + 키워드별 후보 파일 | `find`/`glob` 1회(또는 깊이 2~3 디렉터리 나열) + 핵심 키워드 3~6개의 `grep --files-with-matches`(또는 `files_with_matches` 모드)를 **한 턴에 병렬 호출** |
-| **2. `skeleton`** | 후보 파일의 선언부·절 목록 | 후보 파일(최대 `base` 10개 / `wide` 20개)에 대해 **선언 패턴 정규식 `grep`**(예: `^(def\|class\|func\|struct\|interface\|export\|##)` 등) 또는 파일 상단·헤더 부분만 **병렬 호출** |
-| **3. `body`** | 필요한 심볼 본문만 읽기 | 2걸음에서 얻은 줄 번호를 기준으로 `read_file(StartLine, EndLine)`을 항목당 **최대 160줄**로 제한해 **한 턴에 병렬 호출** |
+| **1. `start`** | Repo layout + keyword candidate files | Run 1 directory listing (`find`/`glob`, depth 2–3) + parallel `grep --files-with-matches` for 3–6 core keywords in **one turn** |
+| **2. `skeleton`** | Declarations & headings of candidates | On candidate files (max `base` 10 / `wide` 20), run **parallel declaration regex `grep`** (e.g. `^(def\|class\|func\|struct\|interface\|export\|##)`) or header reads |
+| **3. `body`** | Read only needed symbol bodies | Using line numbers from Step 2, batch **parallel `read_file(StartLine, EndLine)`** capped at **160 lines per item** |
 
-## 2. 사후 검증 매핑 (`edit-verify`)
+## 2. Post-Edit Verification (`edit-verify`)
 
-- **`changed` 대체**: `git diff --stat` 및 `git diff -U0`의 펑크 헤더(`@@ ... @@ <함수 시그니처>`)를 확인해 수정·삭제된 심볼을 식별합니다.
-- **`refs` 대체**: 변경·삭제된 심볼 이름으로 단어 경계 `grep` (`\b<symbol>\b`)을 실행해 코드·테스트·문서의 잔존 참조를 전수 확인합니다.
+- **`changed` fallback**: Run `git diff --stat` and `git diff -U0` hunk headers (`@@ ... @@ <signature>`) to identify edited or removed symbols.
+- **`refs` fallback**: Run word-boundary `grep` (`\b<symbol>\b`) across code, tests, and docs for every edited, renamed, or deleted symbol.
 
-## 3. 기본 도구 모드에서 특히 주의할 점
+## 3. Key Guardrails in Native Mode
 
-- **1파일 1턴 금지**: 후보 파일 5개를 5턴에 걸쳐 하나씩 열면 매 턴 누적 컨텍스트를 반복 재읽기해 토큰 비용이 크게 늘어납니다. 반드시 **한 턴의 병렬 도구 호출**로 묶습니다.
-- **전체 파일 덤프 금지**: 500줄 이상 파일을 줄 범위 없이 통째로 읽지 말고, 2걸음에서 줄 번호를 먼저 확인한 뒤 필요한 심볼 구간만 읽습니다.
-- **예산 자가 준수**: CLI가 강제해 주지 않으므로, 에이전트 스스로 `base`(`skeleton` 2라운드 / `body` 3라운드) / `wide`(`skeleton` 4라운드 / `body` 5라운드) 상한을 세며 초과하지 않습니다.
+- **No 1-file-per-turn serial reads**: Opening 5 files across 5 turns compounds cache-read tokens. Always **batch parallel tool calls** in a single turn.
+- **No blind full-file dumps**: Never read files > 500 lines without a line range; locate line numbers in Step 2 first.
+- **Self-enforce budgets**: Without the CLI guard, track and respect the round caps yourself: `base` (`skeleton` 2 / `body` 3 rounds) and `wide` (`skeleton` 4 / `body` 5 rounds).

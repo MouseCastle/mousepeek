@@ -1,65 +1,65 @@
-# mousepeek Export (Skill · Plugin 패키징)
+# mousepeek Export (Skill & Plugin Packaging)
 
-`mousepeek`은 루트의 `AGENTS.md`, `rules/`, `tools/`, `queries/`, `templates/`, `checklists/`를 단일 진실 공급원(SSOT)으로 유지합니다.  
-이 디렉터리의 스크립트는 원본을 복제 관리하지 않고, 각 에이전트 플랫폼의 **Skill** 또는 **Plugin** 규격에 맞춰 패키징한 뒤 무결성을 자동 검증합니다.
+`mousepeek` maintains `AGENTS.md`, `rules/`, `tools/`, `queries/`, `templates/`, and `checklists/` at the repository root as the Single Source of Truth (SSOT).  
+The scripts in this directory package those sources into platform-standard **Skill** or **Plugin** bundles and run automated integrity checks.
 
-> 생성된 출력물(`dist/`)은 `.gitignore`에 포함되어 저장소에 커밋되지 않습니다.
+> Generated outputs under `dist/` are listed in `.gitignore` and never committed.
 
-## 1. Skill로 내보내기 (Antigravity · Claude Code · Codex 공통)
+## 1. Export as an Agent Skill (Antigravity / Claude Code / Codex)
 
-표준 `SKILL.md` + `references/` + `scripts/` 구조로 내보냅니다. 코드 탐색·검증 작업일 때만 온디맨드로 로드되므로 평소 대화 컨텍스트를 소모하지 않습니다.
+Generates a standard `SKILL.md` + `references/` + `scripts/` bundle that loads on demand only for code navigation and verification tasks.
 
 ```bash
-# 기본 출력 경로: dist/skill/mousepeek/
+# Default output: dist/skill/mousepeek/
 node export/export-skill.mjs
-# 또는: npm run export:skill
+# or: npm run export:skill
 
-# 원하는 경로로 바로 내보내기
+# Export directly to a target directory
 node export/export-skill.mjs --out /path/to/skills
 
-# 의존성(web-tree-sitter, tree-sitter-wasms)까지 번들에 함께 포함하기 (선택)
+# Optional: include node_modules (web-tree-sitter, tree-sitter-wasms) in the bundle
 node export/export-skill.mjs --self-contained
 ```
 
-### 플랫폼별 설치 경로
-- **Antigravity (전역)**: `~/.gemini/config/skills/` (`--out ~/.gemini/config/skills`)
-- **Antigravity / Codex (프로젝트 단위)**: `<project>/.agents/skills/`
-- **Claude Code (전역 / 프로젝트)**: `~/.claude/skills/` 또는 `<project>/.claude/skills/`
+### Platform Install Paths
+- **Antigravity (global)**: `~/.gemini/config/skills/` (`--out ~/.gemini/config/skills`)
+- **Antigravity / Codex (project)**: `<project>/.agents/skills/`
+- **Claude Code (global / project)**: `~/.claude/skills/` or `<project>/.claude/skills/`
 
-## 2. Plugin으로 내보내기 (Antigravity · Claude Code)
+## 2. Export as a Plugin (Antigravity / Claude Code)
 
-플러그인 단위로 켜고 끌 수 있는 번들로 내보냅니다. 기본값은 **Skill 온디맨드 방식**이며, 모든 대화에서 상시 라우터 규칙을 활성화하고 싶을 때만 `--with-rule`을 붙입니다.
+Packages a toggleable plugin bundle. By default, only the on-demand Skill is included; pass `--with-rule` only if you want an always-on router rule active in every conversation.
 
 ```bash
-# Antigravity 네이티브 플러그인 (기본 출력: dist/plugin-antigravity/mousepeek/)
+# Antigravity native plugin (default output: dist/plugin-antigravity/mousepeek/)
 node export/export-plugin.mjs --target antigravity
-# 또는: npm run export:antigravity
+# or: npm run export:antigravity
 
-# Antigravity 플러그인 + 상시 라우터 규칙(rules/AGENTS.md) 포함
+# Antigravity plugin + always-on router rule (rules/AGENTS.md)
 node export/export-plugin.mjs --target antigravity --with-rule
 
-# Claude Code 플러그인 (기본 출력: dist/plugin-claude/mousepeek/)
+# Claude Code plugin (default output: dist/plugin-claude/mousepeek/)
 node export/export-plugin.mjs --target claude
-# 또는: npm run export:claude
+# or: npm run export:claude
 
-# 지정 경로로 바로 내보내기 (예: Antigravity 전역 플러그인 폴더)
+# Export directly to Antigravity global plugins directory
 node export/export-plugin.mjs --target antigravity --out ~/.gemini/config/plugins
 
-# 의존성(web-tree-sitter, tree-sitter-wasms)까지 번들에 함께 포함하기 (선택)
+# Optional: include node_modules (web-tree-sitter, tree-sitter-wasms) in the bundle
 node export/export-plugin.mjs --target antigravity --self-contained
 ```
 
-### 플랫폼별 설치 경로
-- **Antigravity (전역)**: `~/.gemini/config/plugins/mousepeek/`
-- **Antigravity (프로젝트 단위)**: `<project>/.agents/plugins/mousepeek/`
-- **Claude Code**: `.claude-plugin/plugin.json`이 포함된 `mousepeek/` 디렉터리를 플러그인 경로로 등록
+### Platform Install Paths
+- **Antigravity (global)**: `~/.gemini/config/plugins/mousepeek/`
+- **Antigravity (project)**: `<project>/.agents/plugins/mousepeek/`
+- **Claude Code**: Register the `mousepeek/` directory containing `.claude-plugin/plugin.json`
 
-## 3. 자동 무결성 검증 항목
+## 3. Automated Integrity Checks
 
-내보내기 직후 [`_lib.mjs`](./_lib.mjs)가 아래 항목을 자동으로 검증하며, 1건이라도 실패하면 비정상 종료(exit code 1)합니다.
+Immediately after export, [`_lib.mjs`](./_lib.mjs) verifies the bundle and exits with code 1 on any failure:
 
-1. **`SKILL.md` 규격**: YAML frontmatter 존재 여부, 소문자 kebab-case `name`, `description` 필수 확인
-2. **상대 링크 정합성**: 내보낸 모든 `.md` 파일의 상대 링크가 패키지 내부 실제 파일로 해석되는지 전수 검사 (외부 탈출 링크 차단)
-3. **SSOT 누락 방지**: `rules/workflows/`와 `rules/backends/`에 추가된 새 규칙 파일이 빠짐없이 포함되고 `AGENTS.md` / `SKILL.md`에 라우팅되었는지 검증
-4. **모듈 · 쿼리 검증**: `scripts/` 아래 모든 `.js` / `.mjs` 파일에 `node --check` 실행 및 `queries/*.scm` 누락·빈 파일 여부 확인
-5. **플러그인 매니페스트 검증**: `plugin.json` JSON 유효성, Antigravity 허용 필드 화이트리스트(`suggestedPrompts` 최대 3개 포함), `--with-rule` 사용 시 `rules/AGENTS.md`에 frontmatter 미포함 여부 확인
+1. **`SKILL.md` frontmatter**: Valid YAML frontmatter with lowercase kebab-case `name` and non-empty `description`.
+2. **Relative link integrity**: Every relative Markdown link resolves to an existing file inside the bundle (no broken or escaping links).
+3. **SSOT sync check**: Every rule under `rules/workflows/` and `rules/backends/` is exported and routed in `AGENTS.md` / `SKILL.md`.
+4. **Script & query checks**: Runs `node --check` on every `.js`/`.mjs` module under `scripts/` and verifies all `queries/*.scm` files exist and are non-empty.
+5. **Plugin manifest checks**: Validates `plugin.json` JSON syntax, Antigravity top-level field whitelist (`suggestedPrompts` <= 3), and ensures `rules/AGENTS.md` (when `--with-rule` is set) has no YAML frontmatter.

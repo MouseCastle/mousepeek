@@ -1,18 +1,18 @@
-# 수정 · 검증 자가 점검 게이트 (`edit-gate`)
+# Pre-Report Verification Gate (`edit-gate`)
 
-탐색 종료 시점과 코드 수정 완료 보고 직전에 아래 항목을 점검합니다.
+Check these items when finishing discovery and right before reporting completed code edits.
 
-## 1. 탐색 종료 점검 (`locate`)
+## 1. End of Discovery (`locate`)
 
-- [ ] 3걸음(`start → skeleton → peek/body`)과 선택한 모드 예산(`base` / `wide`)을 우회하지 않았는가?
-- [ ] 탐색 도중 중간 질문으로 프롬프트 캐시를 끊지 않았는가? (갈림길은 목록 끝 1줄로 병기)
-- [ ] `고칠 곳`으로 지정한 심볼은 선언만 보지 않고 실제 본문을 읽고 판단했는가?
-- [ ] 범위 목록에 `파일:줄`만이 아니라 심볼의 `qualname`(또는 문서 절 제목)을 함께 적었는가?
+- [ ] Followed the 3-step protocol (`start -> skeleton -> peek/body`) and chosen mode budget (`base` / `wide`) without bypassing limits?
+- [ ] Avoided mid-search clarifying questions that cool the prompt cache? (Record forks as a 1-line note under the list.)
+- [ ] Read the actual body of every symbol marked `Edit` rather than guessing from declarations alone?
+- [ ] Included symbol `qualname` (or doc section title) in the scope plan, not bare line numbers?
 
-## 2. 수정 완료 점검 (`edit-verify`)
+## 2. Post-Edit Verification (`edit-verify`)
 
-- [ ] `mousepeek changed` (또는 `git diff` 심볼 확인)로 의도하지 않은 심볼 변경·삭제가 없는지 확인했는가?
-- [ ] 시그니처·동작·전제조건이 바뀐 심볼의 호출자를 `refs`(및 가용 시 LSP)로 확인했는가?
-- [ ] 삭제하거나 이름을 바꾼 심볼을 **어휘 검색(`refs` / `grep`)**으로 교차 확인해 코드·테스트·문서에 잔존 참조가 없는지 확인했는가?
-- [ ] 구조 분석이 못 볼 수 있는 동적 호출·매크로·문자열 디스패치 가능성을 고려해 성급하게 "참조 없음"을 단정하지 않았는가?
-- [ ] 대상 저장소 워킹 트리에 임시 탐색 상태나 불필요한 설정 파일이 남지 않았는가?
+- [ ] Ran `mousepeek changed` (or `git diff` hunk check) to verify no unintended symbol edits or deletions?
+- [ ] Checked callers of every symbol with changed signature, behavior, or preconditions via `refs` (and LSP if available)?
+- [ ] Cross-checked every deleted or renamed symbol with **lexical search (`refs` / `grep`)** across code, tests, and docs?
+- [ ] Accounted for dynamic dispatch, macros, or string routing before concluding "no remaining references"?
+- [ ] Confirmed zero temporary state files or unwanted config files were left in the target repository working tree?

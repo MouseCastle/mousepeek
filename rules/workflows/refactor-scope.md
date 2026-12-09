@@ -1,22 +1,22 @@
-# Workflow: 리팩토링 경계 점검 (`refactor-scope`)
+# Workflow: Refactor Boundary Audit (`refactor-scope`)
 
-대형 클래스·모듈을 여러 파일로 분리하거나, 책임을 쪼개고 인터페이스를 재설계할 때 적용합니다.
+Apply when splitting large classes or modules across files, decomposing responsibilities, or redesigning shared interfaces.
 
-## 1. 핵심 경계 원칙 — "파일을 나눠도 상태가 공유되면 분리된 게 아니다"
+## 1. Core Principle — "Splitting Files Without Splitting Shared State Does Not Decouple"
 
-- 대형 클래스나 모듈을 파일만 쪼개어 놓아도 여러 파일이 동일한 멤버 변수·전역 상태·락(mutex)을 함께 만지고 있다면 결합도는 그대로입니다.
-- 리팩토링 전에 **① 어떤 상태(필드·전역 변수)가 어느 파일·함수에 걸쳐 공유되는지**, **② 한 파일에만 닫혀 있어 상태와 함께 떼어낼 수 있는 응집 묶음이 무엇인지**를 먼저 표로 정리합니다.
+- Moving methods into separate files leaves coupling intact if multiple files still mutate the same member fields, globals, or mutexes.
+- Before refactoring, map **(1) which state (fields, globals, locks) is shared across which files/functions** and **(2) which cohesive clusters touch only local state and can be extracted cleanly with their state**.
 
-## 2. 경계 점검 절차
+## 2. Boundary Audit Steps
 
-1. **대상 심볼 뼈대 수집**: 분리 대상 모듈·클래스 파일들의 `skeleton`을 한 번에 뽑아 멤버 함수·타입·상태 목록을 확보합니다.
-2. **상태 접근 교차 확인**: 핵심 상태 필드(특히 락, 캐시, 세션 상태, 설정 구조체)를 대상으로 `refs <필드명>`을 실행해 **어느 메서드·어느 파일이 그 상태에 닿는지** 정리합니다.
-   - 대부분 메서드가 닿는 필드 → 핵심 중심 상태(락/컨텍스트)
-   - 특정 파일·메서드 묶음만 닿는 필드 → **상태와 함께 분리 가능한 1순위 후보**
-   - 여러 파일에 흩어져 쓰이는 필드 → 분리 전 인터페이스 경계를 먼저 정해야 할 공유 상태
-3. **외부 진입점과 내부 구현 분리**: 외부 호출자가 참조하는 공개 심볼은 `refs`로 호출 경계를 먼저 확인하고, 내부 구현만 단계적으로 이동합니다.
-4. **지표는 설계 신호로만 보고**: 순환 의존, 지나치게 넓은 공유 상태, 과도하게 큰 파일 같은 구조 신호를 발견하면 임의로 이름을 바꾸거나 무관한 파일까지 건드리지 말고 **작업 범위 밖 신호로 분리 보고**합니다.
+1. **Collect target skeletons**: Run `skeleton` across the target module/class files in one batch to capture members, types, and inheritance.
+2. **Cross-check state access**: Run `refs <field>` on key state fields (locks, caches, session state, config structs) to see **which methods and files touch each field**:
+   - Touched by most methods -> core central state (lock/context)
+   - Touched only by one cohesive group -> **top candidate to extract together with its state**
+   - Scattered across multiple files -> shared state requiring an explicit interface boundary first
+3. **Separate public entrypoints from internals**: Check external callers of public symbols with `refs` first, then migrate internals incrementally.
+4. **Report structural smells out-of-scope**: If you spot circular dependencies, overly wide shared state, or oversized files outside the requested task, do not silently rename or touch unrelated files—report them separately as out-of-scope signals.
 
-## 3. 프로젝트별 제외 규칙 (선택)
+## 3. Optional Project Excludes
 
-생성 코드(`build/`, `*.pb.*`)나 외부 `vendor/` 코드가 리팩토링 탐색에 섞이면 [`templates/mousepeek.toml`](../../templates/mousepeek.toml)을 참고해 대상 저장소 루트에 `.mousepeek.toml`을 둘 수 있습니다(기본 `.gitignore`에 이미 포함된 경우 불필요).
+If generated code (`build/`, `*.pb.*`) or vendored code pollutes refactoring lookups (and is not already in `.gitignore`), see [`templates/mousepeek.toml`](../../templates/mousepeek.toml) for optional `.mousepeek.toml` overrides.

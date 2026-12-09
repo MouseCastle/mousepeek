@@ -1,14 +1,14 @@
-# 수정 범위 목록 (Scope Plan)
+# Scope Plan
 
-<!-- 3걸음 탐색(start → skeleton → peek/body) 완료 후 아래 형식으로 한 줄에 하나씩 출력합니다.
-     본문을 읽지 못한 자리는 "확인할 호출자"에 두고 "(미열람)"으로 표시합니다. -->
+<!-- After bounded 3-step discovery (start -> skeleton -> peek/body), list one item per line.
+     Place unread sites under "Verify Caller" with "(unread — check during edit)". -->
 
 ```text
-고칠 곳 | <저장소 기준 파일 경로> | <심볼 qualname 또는 문서 절 제목>
-고칠 곳 | <저장소 기준 파일 경로> | <심볼 qualname>
-확인할 호출자 | <파일 경로> | <심볼 qualname> (미열람 — 수정 중 확인)
-새로 만듦 | <파일 경로> | <심볼 또는 파일 이름>
+Edit | <repo-relative file path> | <symbol qualname or doc section title>
+Edit | <repo-relative file path> | <symbol qualname>
+Verify Caller | <file path> | <symbol qualname> (unread — check during edit)
+Create | <file path> | <symbol or file name>
 ```
 
-<!-- 문서·지시가 정하지 않은 설계 갈림길이 수정 범위를 가른다면, 기본안으로 위 목록을 완성한 뒤 아래에 1줄만 덧붙입니다. -->
-- 갈림길(선택): `<가장 그럴듯한 기본안>` 기준으로 잡음 (`<대안>` 선택 시 `<영향 파일>` 추가 필요)
+<!-- If an unspecified design fork affects edit scope, complete the list with the most likely default and add 1 line below. -->
+- Fork (optional): scoped assuming `<default choice>` (if `<alternative>` is chosen instead, also check `<additional file>`)

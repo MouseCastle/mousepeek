@@ -1,56 +1,54 @@
-# Workflow: 3걸음 한정 탐색 (`locate`)
+# Workflow: Bounded 3-Step Locate (`locate`)
 
-버그 위치 파악, 기능 추가 지점 탐색, 작업 착수 전 수정 범위 확정에 적용합니다.  
-목적은 **"코드베이스 전체 이해 → 작업 영역 확인 → 수정"**을 **"예산 내 작업 영역 확인 → 수정"**으로 단축하는 것입니다.
+Apply when locating bugs, finding feature insertion points, or scoping edits before changing code.  
+Goal: shorten **"understand entire codebase -> locate edit area -> edit"** into **"locate edit area within budget -> edit"**.
 
-## 1. 네 걸음 절차 (및 Fast-path)
+## 1. Four-Step Procedure (and Fast-Paths)
 
-- **소형 작업 Fast-path**: 수정할 파일 경로와 심볼이 이미 명시되어 있고 단일 파일(특히 80줄 이하) 수정이면 3걸음을 생략하고 곧장 `peek <파일::심볼>` 또는 지정 범위 읽기로 진입합니다.
-- **심볼이 뚜렷할 때 2걸음 직행**: 1걸음(`start`) 직후 핵심 심볼 이름이 명확하면 2걸음(`skeleton`)을 건너뛰고 `peek <심볼...>`(본문 + 1홉 호출 관계 + 불확실성 카운트)으로 바로 범위를 확정할 수 있습니다.
+- **Small-task fast-path**: When the target file path and symbol are already given for a single-file edit (especially <= 80 lines), skip the 3 steps and jump straight to `peek <file::symbol>` or a line-range read.
+- **2-step shortcut for clear symbols**: If core symbol names are clear right after Step 1 (`start`), skip Step 2 (`skeleton`) and run `peek <symbol...>` (body + 1-hop calls/imports + uncertainty count) to lock down the scope directly.
 
-1. **1걸음 — `start` (지형 + 키워드 후보 파일)**
-   - 지시에서 핵심 도메인 낱말·식별자·에러 문구 3~8개를 한 번에 넘깁니다.
-   - 저장소 디렉터리 구조(출력 예산 초과 시 깊이 2 요약 + 키워드 매칭 폴더만 자동 펼침)와 키워드별 출현 빈도 상위 파일을 한 턴에 확보합니다.
-2. **2걸음 — `skeleton` (후보 파일의 선언부 · 문서 절 목록)**
-   - 1걸음 결과에서 고칠 가능성이 높은 후보 파일만 골라 선언 목록(함수·클래스·메서드·타입, 문서는 `#` 절 목차, `.proto`는 `message`/`service`/`rpc`)을 한 번에 봅니다.
-   - **80줄 이하의 짧은 파일**은 별도 `body` 왕복을 없애기 위해 본문이 바로 인라인 표시됩니다.
-3. **3걸음 — `peek` 또는 `body` (심볼 본문 + 1홉 관계 · 문서 절 · 줄 범위 읽기)**
-   - 호출자·연관 심볼까지 함께 봐야 하는 핵심 심볼은 **`peek <심볼|파일::심볼>...`**으로 본문(160줄 캡) + 1홉 callees/callers 1줄 요약 + 불확실성 카운트를 한 번에 받습니다.
-   - 문서 절(`파일#절`)이나 특정 줄 구간(`파일:시작-끝`)은 `body`로 읽습니다.
-4. **4걸음 — 수정 범위 목록 출력**
-   - [`templates/scope-plan.md`](../../templates/scope-plan.md) 형식으로 최종 목록을 냅니다.
+1. **Step 1 — `start` (Repo layout + keyword candidate files)**
+   - Pass 3–8 core domain words, identifiers, or error phrases in one call.
+   - Get the directory structure (auto depth-2 summary + matched directories when over budget) and top matching files per keyword in one turn.
+2. **Step 2 — `skeleton` (Declarations, inheritance & doc headings)**
+   - Pass only likely candidate files from Step 1 to inspect declarations (functions, classes with `: Base` inheritance, methods, types; `#` headings for Markdown; `message`/`service`/`rpc` for `.proto`) in one batch.
+   - **Short files (<= 80 lines)** auto-inline their body to save an extra `body` round-trip.
+3. **Step 3 — `peek` or `body` (Symbol body + 1-hop graph / doc sections / line spans)**
+   - For key symbols where callers or callees matter, run **`peek <symbol|file::symbol>...`** to get the body (160-line cap) + 1-hop callees/imports/callers + uncertainty summary in one shot.
+   - Use `body` for Markdown sections (`file#Heading`) or explicit line ranges (`file:start-end`).
+4. **Step 4 — Emit Scope Plan**
+   - Output the final scope list following [`templates/scope-plan.md`](../../templates/scope-plan.md).
 
-## 2. 탐색 예산 (Mode Budget)
+## 2. Mode Budget
 
-2걸음(`skeleton`)과 3걸음(`body`)은 정보가 부족할 때 한도 안에서 추가 호출할 수 있습니다. 한도에 닿으면 더 파고들지 말고 **지금까지 읽은 근거로 목록을 확정**하고, 못 읽은 자리는 `확인할 호출자`로 남깁니다.
+Steps 2 (`skeleton`) and 3 (`body`) may be called additional rounds within limits when needed. Once a limit is reached, stop digging and **finalize the scope list from evidence already read**, marking unread spots as `Verify Caller`.
 
-| 모드 | `skeleton` 1회 상한 | `body` 1회 상한 | 최대 라운드 (`skeleton` / `body`) | 언제 쓰나 |
+| Mode | `skeleton` per call | `body` per call | Max rounds (`skeleton` / `body`) | When to use |
 | :--- | :--- | :--- | :--- | :--- |
-| **`base`** *(기본)* | 파일 10개 | 항목 15개 | 2회 / 3회 | 일반 버그 수정, 단일 모듈·기능 변경 (토큰 최소) |
-| **`wide`** | 파일 20개 | 항목 30개 | 4회 / 5회 | 여러 계층·스토어·프로토콜에 걸친 변경, 놓침 비용이 큰 작업 |
+| **`base`** *(default)* | 10 files | 15 targets | 2 / 3 | Normal bug fixes, single-module or focused changes (lowest tokens) |
+| **`wide`** | 20 files | 30 targets | 4 / 5 | Cross-layer, cross-module, or high-miss-cost contract changes |
 
-- 시작할 때 모드를 한 번 정하면 탐색 도중에 모드를 올리지 않습니다.
-- 1걸음 후보 파일이 많이 나왔다는 이유만으로 자동으로 `wide`로 바꾸지 않습니다. (어느 태스크든 키워드 후보는 넓게 나오기 마련입니다.)
-- **모듈·경로와 정밀 필터 우선 (`refs`)**: 대형 저장소에서는 `--path <디렉터리|파일>`, `--code-only`(멀티라인 주석·문서 제외), `--no-tests`로 범위를 좁히고, 고빈도 심볼/시그니처는 `--and` 또는 `-E`/`--regex`와 `--exclude`로 한 번에 정밀 필터링합니다.
-- **독립 조회는 적정 크기로 병렬 배치**: 확인해야 할 후보 심볼이나 참조가 여러 개면 턴마다 1개씩 직렬 호출하지 말고 `peek <심볼1> <심볼2> ...` 배치나 독립 `refs` 병렬 호출로 묶어 턴 수(캐시 읽기 누적)를 최소화합니다. 단, `find body`는 출력 예산(8.5KB) 분할 축약을 피하기 위해 한 번에 4~8개 단위로 나누어 조회합니다.
-- **조기 종료 기준(Stop Condition)**: 원천 심볼 체인, 직접 파급 호출부, 핵심 테스트 지점이 근거와 함께 확보되면 주변 유틸리티나 간접 참조를 추가로 파고들지 말고 즉시 4걸음(수정 범위 목록 출력)으로 마감합니다.
+- Do not escalate mode mid-search once chosen at the start.
+- Do not switch to `wide` merely because Step 1 returned many keyword hits.
+- **Scope with path and precision filters (`refs`)**: On large repos, narrow with `--path <dir|file>`, `--code-only` (AST comment/string exclusion), and `--no-tests`. For high-frequency symbols or signatures, narrow in one call with `--and` or `-E`/`--regex` plus `--exclude`.
+- **Batch independent lookups cleanly**: Do not run 1 independent `peek`/`refs` per turn; group them into `peek <s1> <s2> ...` or parallel `refs` calls to minimize turn count (cache-read compounding). Batch `find body` in groups of 4–8 targets to avoid 8.5 KB budget slicing.
+- **Stop condition**: Once the root symbol chain, direct callers/overrides, and key tests are verified with evidence, stop digging into peripheral utilities and emit Step 4 immediately.
 
-## 3. 출력 목록 형식
+## 3. Output Format
 
-상세 예시는 [`templates/scope-plan.md`](../../templates/scope-plan.md)를 따릅니다.
+See [`templates/scope-plan.md`](../../templates/scope-plan.md) for the full template.
 
 ```text
-고칠 곳 | <저장소 기준 파일 경로> | <심볼 qualname 또는 문서 절 제목>
-확인할 호출자 | <파일 경로> | <심볼 qualname> (미열람 시 사유 표시)
-새로 만듦 | <파일 경로> | <심볼 또는 파일 이름>
+Edit | <repo-relative path> | <symbol qualname or section title>
+Verify Caller | <path> | <symbol qualname> (note reason if unread)
+Create | <path> | <symbol or file name>
 ```
 
-## 4. 피해야 할 안티패턴
+## 4. Anti-Patterns to Avoid
 
-아래 패턴은 재현율 이득 없이 턴 수와 토큰 비용만 키우기 쉬우므로 피합니다.
-
-- **걸음 밖 우회 읽기**: 예산이 남았거나 다 썼을 때 `grep`/`find`/전체 파일 읽기로 예산을 우회해 개별 파일을 계속 여는 행위
-- **턴당 1호출 직렬 탐색 · 과탐색**: 독립적인 `peek`/`refs` 조회를 한 턴에 하나씩 나누어 부르거나, 원천과 직접 호출부가 이미 확정된 뒤 주변 심볼을 계속 열어 턴 수(캐시 읽기 토큰)만 키우는 행위
-- **중간 질문 중단**: 목록을 내기 전에 사용자에게 설계 선택지를 묻고 대기를 거는 행위 (캐시 미스 유발)
-- **장황한 선택지 표 작성**: 결정 사항을 장문의 비교표로 정리해 출력 토큰을 낭비하는 행위 (갈림길은 목록 아래 1줄 메모로 충분)
-- **초기 전체 맵 주입**: 작업 지시와 무관한 저장소 전체 심볼 목록이나 긴 자동 요약문을 시작 컨텍스트에 넣는 행위
+- **Bypassing the budget**: Dropping out to shell `grep`/`find` or raw whole-file reads around the step limits.
+- **1-call-per-turn serial browsing / over-exploration**: Splitting independent `peek`/`refs` across turns or continuing to inspect unrelated helpers after root + callers are confirmed.
+- **Mid-search clarifying questions**: Pausing to ask the user before completing the scope plan (cools the prompt cache).
+- **Verbose option matrices**: Long comparison tables waste output tokens (record forks as a 1-line note under the list).
+- **Upfront full-repo map injection**: Stuffing unrelated symbol dumps into the starting context.

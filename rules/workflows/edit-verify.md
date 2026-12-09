@@ -1,29 +1,29 @@
-# Workflow: 수정 중 조회 및 사후 검증 (`edit-verify`)
+# Workflow: In-Edit Lookup & Post-Edit Verification (`edit-verify`)
 
-수정 범위 목록을 낸 뒤 실제 코드를 고치는 과정과, 편집을 마친 직후의 영향도 점검 절차입니다.
+Apply while editing code after scoping and immediately after completing edits to verify impact.
 
-## 1. 수정 중 조회 (탐색 예산 해제)
+## 1. In-Edit Lookup (Discovery Round Cap Lifted)
 
-실제 수정에 들어가면 탐색 3걸음의 라운드 제한은 적용되지 않습니다. 다만 여전히 **파일 전체 무작위 열람 대신 심볼·범위 단위 조회**를 유지합니다.
+Once editing begins, the 3-step round cap no longer blocks reads, but **keep reading at symbol or line-range granularity instead of dumping whole files**.
 
-- **이름 위치·참조 확인**: `mousepeek refs <이름>` (또는 기본 도구 `grep`)으로 해당 이름이 나오는 줄과 **그 줄을 감싼 심볼**을 함께 봅니다.
-- **필요한 본문만 열기**: 참조 목록에서 영향 가능성이 있는 심볼만 골라 `body` 또는 지정 줄 범위(`file:start-end`)로 읽습니다.
-- **LSP / 타입체커가 있는 환경**: C++ `clangd`, TypeScript `tsc`, Rust `rust-analyzer`, Python `pyright` 등이 사용 가능하면 정밀 타입·오버로드 추적은 LSP/컴파일러에 맡기고, `mousepeek`은 턴 절약과 어휘 누락 검증 역할에 집중합니다.
+- **Check references with enclosing symbols**: Run `mousepeek refs <name>` (or `grep`) to see matching lines alongside their enclosing symbol `qualname`.
+- **Read only affected bodies**: Open only potentially affected symbols via `peek`/`body` or `file:start-end`.
+- **When an LSP or typechecker is available**: Delegate compiler-grade type/overload tracking to `clangd`, `tsc`, `rust-analyzer`, or `pyright`, while using `mousepeek` for fast bounded lookup and lexical residual checks.
 
-## 2. 수정 완료 직후 3단계 검증
+## 2. Three-Step Post-Edit Verification
 
-코드 편집을 마쳤으면 같은 태스크 안에서 아래 세 가지를 순서대로 확인합니다.
+Right after finishing edits in the same task, verify in order:
 
-1. **심볼 단위 변경분 확인 (`changed`)**
-   - `HEAD`(또는 기준 커밋) 대비 **추가된 심볼 / 수정된 심볼 / 삭제된 심볼** 목록을 추출합니다.
-   - 의도하지 않은 심볼이 수정되거나 시그니처가 깨지지 않았는지 1차 대조합니다.
-2. **수정된 심볼의 호출자 영향 확인**
-   - 동작·반환값·인자·전제조건이 바뀐 심볼에 대해 `refs <심볼 이름>`(및 가능한 경우 LSP Find References)으로 호출자를 확인합니다.
-   - 호출자가 바뀐 계약(contract)에 맞는지 본문으로 판단합니다.
-3. **삭제·리네이밍된 심볼의 잔존 참조 확인**
-   - 삭제하거나 이름을 바꾼 모든 심볼에 대해 **어휘 검색(`refs` / `grep`)**을 실행합니다.
-   - 코드뿐 아니라 문서(`.md`), 스키마(`.proto`, `.sql`), 설정·테스트 파일에 낡은 이름이 남지 않았는지 확인합니다.
+1. **Symbol-level diff (`changed`)**
+   - Extract **added / edited / removed symbols** against `HEAD` (or `--base-ref`).
+   - Confirm no unintended symbols were modified or broken.
+2. **Caller impact for modified symbols**
+   - For any symbol whose behavior, return value, parameters, or preconditions changed, run `refs <symbol>` (and LSP Find References if available).
+   - Inspect caller bodies to verify contract compatibility.
+3. **Residual references for deleted or renamed symbols**
+   - Run **lexical search (`refs` / `grep`)** for every deleted or renamed symbol.
+   - Check code, docs (`.md`), schemas (`.proto`, `.sql`), configs, and tests for stale names.
 
-## 3. 완료 보고 전 게이트
+## 3. Pre-Report Gate
 
-최종 보고를 작성하기 전에 [`checklists/edit-gate.md`](../../checklists/edit-gate.md)의 모든 항목을 점검합니다.
+Check every item in [`checklists/edit-gate.md`](../../checklists/edit-gate.md) before writing your final response.

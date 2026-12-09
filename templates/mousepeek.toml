@@ -1,22 +1,22 @@
-# mousepeek 선택형 프로젝트 설정 (.mousepeek.toml)
-# 이 파일은 필수가 아닙니다. 없으면 .gitignore와 기본 제외 규칙으로 Zero-config 동작합니다.
-# 필요할 때만 대상 저장소 루트에 `.mousepeek.toml`로 복사해 사용하세요.
+# mousepeek optional per-repository configuration (.mousepeek.toml)
+# Not required: without this file, mousepeek runs zero-config using .gitignore and built-in defaults.
+# Copy to `.mousepeek.toml` at your target repository root only when overrides are needed.
 
 [find]
-# 기본 탐색 예산 모드: "base" (기본) 또는 "wide"
+# Default discovery budget mode: "base" (default) or "wide"
 mode = "base"
 
 [classify]
-# 탐색과 색인에서 완전히 제외할 경로 glob (생성물, 벤더, 외부 코드)
+# Glob patterns completely excluded from discovery and indexing (generated code, vendors, artifacts)
 exclude = [
   # "generated/**",
   # "**/*.pb.cc",
   # "third_party/**",
 ]
 
-# test로 분류할 경로 glob
-# - `find start` 구조 출력에서 test 전용 폴더를 파일 수로 접어 표시
-# - `refs --no-tests` 필터링 및 `refs`/`peek` 제품 코드 우선 정렬 기준
+# Glob patterns classified as tests:
+# - Folded into file counts in `find start` directory trees
+# - Filtered by `refs --no-tests` and deprioritized below product code in `refs` / `peek`
 test = [
   "tests/**",
   "test/**",

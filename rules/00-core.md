@@ -1,31 +1,31 @@
-# 00. 공통 불변 원칙 (Core Principles)
+# 00. Core Principles
 
-`mousepeek`의 모든 워크플로우와 백엔드가 예외 없이 지키는 다섯 가지 원칙입니다.
+Five invariant rules enforced across every `mousepeek` workflow and backend.
 
-## 1. 턴 수가 곧 비용이다 (Batch Over Sequential)
+## 1. Turn Count Is Cost (Batch Over Sequential)
 
-- AI 코딩 에이전트의 탐색 비용 대부분은 "검색 결과 크기"가 아니라 **응답 턴이 길어지며 매 턴 누적 컨텍스트를 다시 읽는 오버헤드**에서 발생합니다.
-- 파일을 하나 열고 생각하고 다시 하나 여는 순차 탐색을 금지합니다.
-- 같은 단계의 조회(`start`의 키워드, `skeleton`의 후보 파일, `body`의 후보 심볼)는 **한 턴에 묶어(batch) 한 번에 호출**합니다.
+- Most exploration cost in AI coding agents comes not from search result size, but from **long turn chains repeatedly re-reading an ever-growing context window**.
+- Never open one file, think, and open the next sequentially.
+- **Batch independent lookups of the same step** (`start` keywords, `skeleton` candidate files, `peek`/`body` target symbols) into a single turn.
 
-## 2. 탐색 중 프롬프트 캐시를 식히지 않는다 (Protect Prompt Cache)
+## 2. Protect the Prompt Cache
 
-- 탐색 도중에 "A로 할까요 B로 할까요?" 같은 확인 질문을 던져 턴을 끊지 않습니다. 사용자가 답하는 동안 프롬프트 캐시가 식어 이후 비용이 크게 뜁니다.
-- 문서나 지시가 정하지 않은 설계 갈림길이 수정 범위를 가른다면, **가장 그럴듯한 기본안으로 탐색 목록을 끝까지 완성한 뒤 목록 끝에 갈림길을 한 줄로 병기**합니다.
-- 시작 컨텍스트에 작업과 무관한 저장소 전체 맵이나 긴 자동 요약문을 선주입하지 않습니다.
+- Do not interrupt discovery with mid-search questions ("Should we do A or B?"). Waiting for user input cools the prompt cache and spikes downstream cost.
+- If an unspecified design fork affects edit scope, **complete the scope plan using the most reasonable default and append the fork as a 1-line note at the end**.
+- Never inject an unrelated full-repository map or verbose auto-summary into the starting context.
 
-## 3. 뼈대를 먼저 보고 본문으로 판단한다 (Skeleton First, Body to Decide)
+## 3. Skeleton First, Body to Decide
 
-- 파일 전체를 무작정 읽지 않습니다. **저장소 구조·키워드 히트(`start`) → 선언·절 목록(`skeleton`) → 필요한 심볼 본문(`body`, 항목당 160줄 상한)** 순서로 점진적으로 깊이를 늘립니다.
-- 반대로 구조 목록(`skeleton`, `refs` 결과)만 보고 동작을 추측해 수정하지 않습니다. **후보는 구조로 고르고, 수정 판단은 반드시 실제 본문을 읽고 내립니다.**
+- Never dump whole files blindly. Increase depth progressively: **repo tree & keyword hits (`start`) -> declarations & inheritance (`skeleton`) -> needed symbol bodies (`peek`/`body`, 160-line cap per item)**.
+- Conversely, never guess behavior and edit solely from `skeleton` or `refs` lines. **Select candidates from structure, but decide edits only after reading the actual body.**
 
-## 4. 정직한 불확실성 — 부재를 조용히 결론하지 않는다 (Honest Uncertainty)
+## 4. Honest Uncertainty — Never Silently Conclude Absence
 
-- AST·정규식 기반 구조 도구는 동적 디스패치, 리플렉션, 매크로 토큰 결합(`##`), 문자열 기반 라우팅, 암묵적 소멸자·연산자 오버로드를 놓칠 수 있습니다.
-- 따라서 구조 조회 결과가 0건이어도 **"호출자 없음 / 삭제 안전"이라고 단정하지 않습니다.**
-- 삭제·시그니처 변경·리네이밍 시에는 반드시 **어휘 검색(`mousepeek refs` 또는 `grep`)으로 원문 전체를 교차 확인**하고, 확인하지 못한 호출자는 "확인할 호출자(미열람)"로 명시합니다.
+- Syntax parsers can miss dynamic dispatch, reflection, macro token pasting (`##`), string-based routing, or implicit operator overloads.
+- Zero structural hits **never prove "no callers / safe to delete"**.
+- Before deleting, renaming, or changing signatures, **always cross-check raw text with lexical search (`mousepeek refs` or `grep`)**, and explicitly list uninspected callers as `Verify Caller (unread)`.
 
-## 5. `qualname` 기록과 저장소 비오염 (Zero Setup, Zero Pollution)
+## 5. Record `qualname` & Zero Repository Pollution
 
-- 요약·범위 목록·인계 메모에는 `파일:줄번호`만 적지 말고 **심볼의 한정 이름(`qualname`, 예: `SessionManager::refresh` 또는 `file.py::parse_token`)**을 함께 적습니다. 줄 번호는 편집 한 번에 어긋납니다.
-- 대상 저장소에 도구 코드나 임시 상태 파일을 복사·생성하지 않습니다. `.gitignore`를 자동 존중하며, 별도 설정 파일 없이도 즉시 동작해야 합니다.
+- In scope plans and handoff notes, record the **qualified symbol name (`qualname`, e.g., `SessionManager::refresh` or `file.py::parse_token`)** alongside paths, not bare line numbers that shift after a single edit.
+- Never copy tool scripts or create transient state files inside the target repository. Respect `.gitignore` automatically and work zero-config out of the box.
