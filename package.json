@@ -5,6 +5,31 @@
   "type": "module",
   "license": "MIT",
   "author": "MouseCastle",
+  "keywords": [
+    "ai-coding-agent",
+    "tree-sitter",
+    "code-navigation",
+    "ast",
+    "cli",
+    "agent-skills",
+    "claude-code",
+    "codex",
+    "gemini-cli"
+  ],
+  "files": [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "LICENSE",
+    "README.md",
+    "README.ko.md",
+    "checklists/",
+    "export/",
+    "queries/",
+    "rules/",
+    "templates/",
+    "tools/"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/MouseCastle/mousepeek.git"
