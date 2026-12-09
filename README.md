@@ -57,7 +57,7 @@ node tools/mousepeek.mjs changed --root /path/to/repo
 ### Example Output (`skeleton` & `peek`)
 
 ```text
-## src/detectors.hpp  (140줄)
+## src/detectors.hpp  (140 lines)
      3-18  class     demo::BaseAlgo
     13-17  method    demo::BaseAlgo::load
     20-25  class     demo::FastDetector : BaseAlgo
@@ -70,11 +70,11 @@ node tools/mousepeek.mjs changed --root /path/to/repo
     9      return fetchRecord<string>(token);
    10    }
 
-### 1-hop callees (AST 프로젝트 내부 호출)
+### 1-hop callees (AST project calls)
   fetchRecord  (src/auth.ts:3)
 
 # imports (1): ./client
-# summary: callers 제품 0 / test 0 / 문서 0 (어휘 0줄) | callees 확정 1 / 모호 0 | 전체 어휘 확인: refs refresh
+# summary: callers product 0 / test 0 / docs 0 (lexical 0 lines) | callees exact 1 / ambig 0 | full lexical check: refs refresh
 ```
 
 ## Components

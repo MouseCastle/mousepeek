@@ -163,7 +163,7 @@ function resolveQueriesDir() {
       return dir;
     }
   }
-  throw new Error(`mousepeek queries/ 디렉터리를 찾지 못했습니다 (탐색: ${candidates.join(', ')})`);
+  throw new Error(`mousepeek queries/ directory not found (checked: ${candidates.join(', ')})`);
 }
 
 async function ensureRuntime() {
@@ -172,7 +172,7 @@ async function ensureRuntime() {
     ParserCtor = require('web-tree-sitter');
   } catch (err) {
     throw new Error(
-      `web-tree-sitter 모듈을 불러오지 못했습니다. mousepeek 저장소에서 \`npm install\`을 먼저 실행하세요 (${err.message})`
+      `Failed to load web-tree-sitter. Run \`npm install\` in the mousepeek repository first (${err.message})`
     );
   }
   try {
@@ -180,7 +180,7 @@ async function ensureRuntime() {
     wasmOutDir = path.join(path.dirname(pkgPath), 'out');
   } catch (err) {
     throw new Error(
-      `tree-sitter-wasms 패키지를 찾지 못했습니다. mousepeek 저장소에서 \`npm install\`을 먼저 실행하세요 (${err.message})`
+      `Failed to locate tree-sitter-wasms. Run \`npm install\` in the mousepeek repository first (${err.message})`
     );
   }
   await ParserCtor.init();
@@ -193,11 +193,11 @@ export async function ensureLanguage(langKey) {
   await ensureRuntime();
   const wasmPath = path.join(wasmOutDir, `tree-sitter-${langKey}.wasm`);
   if (!fs.existsSync(wasmPath)) {
-    throw new Error(`언어 WASM 파일을 찾지 못했습니다: ${wasmPath}`);
+    throw new Error(`Language WASM grammar not found: ${wasmPath}`);
   }
   const scmPath = path.join(resolveQueriesDir(), `${langKey}.scm`);
   if (!fs.existsSync(scmPath)) {
-    throw new Error(`언어 쿼리 파일을 찾지 못했습니다: ${scmPath}`);
+    throw new Error(`Language query file not found: ${scmPath}`);
   }
   const lang = await ParserCtor.Language.load(wasmPath);
   const scm = fs.readFileSync(scmPath, 'utf8');

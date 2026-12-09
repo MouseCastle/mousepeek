@@ -194,11 +194,11 @@ describe('Offline 4-way BypassGuard analyzer', () => {
   it('routes findings into PARSER_QUERY_MISS, RANKING_BUDGET_CAP, MISSING_CLI_CAPABILITY, and AGENT_HABIT', () => {
     const events = [
       { idx: 1, kind: 'read_file', path: 'mousepeek/rules/workflows/locate.md', start: 1, end: 56 },
-      { idx: 2, kind: 'run_command', cmd: 'node mousepeek.mjs peek Foo::bar', out: '## peek Foo::bar\n  (심볼을 찾지 못했습니다)', exitCode: 0 },
+      { idx: 2, kind: 'run_command', cmd: 'node mousepeek.mjs peek Foo::bar', out: '## peek Foo::bar\n  (symbol not found; cross-check with `mousepeek refs Foo::bar`)', exitCode: 0 },
       { idx: 3, kind: 'run_command', cmd: 'rg "Foo::bar" src/', out: 'src/foo.cpp:10', exitCode: 0 },
-      { idx: 4, kind: 'run_command', cmd: 'node mousepeek.mjs refs write', out: '# refs write: 200줄 | 출력 예산(8500자)으로 상위 50줄만 표시', exitCode: 0 },
-      { idx: 5, kind: 'run_command', cmd: 'node mousepeek.mjs find body a b', out: 'body는 이번 찾기에서 3번까지입니다(base 모드).', exitCode: 2 },
-      { idx: 6, kind: 'run_command', cmd: 'node mousepeek.mjs refs -E "bad["', out: '잘못된 정규식 패턴', exitCode: 2 },
+      { idx: 4, kind: 'run_command', cmd: 'node mousepeek.mjs refs write', out: '# refs write: 200 lines (12 files) | showing top 50 lines within 8500-char budget', exitCode: 0 },
+      { idx: 5, kind: 'run_command', cmd: 'node mousepeek.mjs find body a b', out: 'body limit reached: max 3 rounds (base mode, already used 3).', exitCode: 2 },
+      { idx: 6, kind: 'run_command', cmd: 'node mousepeek.mjs refs -E "bad["', out: 'Invalid regex pattern (bad[): Unterminated character class', exitCode: 2 },
       { idx: 7, kind: 'read_file', path: 'src/other.cpp', start: 1, end: 40 }
     ];
     const res = analyzeEvents(events, 'synthetic');

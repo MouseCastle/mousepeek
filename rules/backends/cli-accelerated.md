@@ -26,7 +26,7 @@ mousepeek find limits [--session ID]
 ```
 
 - `peek`과 `refs`는 1단계 어휘 사전 필터(`git grep -l -I --untracked`, 비-git 폴더는 JS 폴백)로 후보 파일만 추린 뒤 2단계 타겟 AST 파싱을 수행하며, OS 임시 폴더의 `(mtime, size)` 및 `.scm` 해시 기반 증분 캐시를 자동 사용합니다.
-- `peek`, `refs`, `find skeleton`, `find body` 모두 전체 출력을 8.5KB 이내로 제어해 도구 출력 잘림(truncation)을 방지합니다. 불확실성 요약 줄(`# summary: ...`, `# uncertainty: AST ERROR/macro ...`)과 다중 모듈 호출자 분포(`# callers 분포: ...`)를 보고 미표시 호출자나 AST 오류 구간이 있으면 필요한 모듈/심볼만 `refs`로 확장 확인합니다.
+- `peek`, `refs`, `find skeleton`, `find body` 모두 전체 출력을 8.5KB 이내로 제어해 도구 출력 잘림(truncation)을 방지합니다. 불확실성 요약 줄(`# summary: ...`, `# uncertainty: AST ERROR/macros ...`)과 다중 모듈 호출자 분포(`# callers distribution: ...`)를 보고 미표시 호출자나 AST 오류 구간이 있으면 필요한 모듈/심볼만 `refs`로 확장 확인합니다.
 - `find body`에 15개 이상 대상을 한 번에 몰아넣으면 8.5KB 출력 예산이 과도하게 분할되어 본문이 중간 축약될 수 있으므로, 4~8개 단위로 나누어 조회합니다.
 - 한 번에 넘긴 항목 수가 모드 상한(`base`: skeleton 10/2회, body 15/3회 | `wide`: skeleton 20/4회, body 30/5회)을 넘거나 라운드 상한에 도달하면 CLI가 요청을 거절합니다. 같은 저장소에서 병렬 탐색 세션이 겹칠 때는 `--session <ID>`로 예산 상태를 분리할 수 있습니다.
 - 거절되면 우회하지 말고 후보를 압축해 다시 호출하거나, 라운드 소진 시 지금까지 읽은 내용으로 목록을 확정합니다.

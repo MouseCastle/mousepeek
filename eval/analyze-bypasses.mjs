@@ -123,8 +123,8 @@ export function analyzeEvents(events, label = 'session') {
         const sub = parseMousepeekSubcmd(cmd);
 
         if (exitCode !== 0) {
-          const isBudget = /상한|예산|라운드|소진|한도|번까지입니다/.test(out);
-          const isBadUserArg = /잘못된 정규식|알 수 없는 옵션/.test(out);
+          const isBudget = /limit reached|accepts at most|output budget|상한|예산|라운드|소진|한도|번까지입니다/i.test(out);
+          const isBadUserArg = /Invalid regex pattern|Unknown option|잘못된 정규식|알 수 없는 옵션/i.test(out);
           findings.push({
             idx: ev.idx,
             bucket: isBudget ? 'RANKING_BUDGET_CAP' : (isBadUserArg ? 'AGENT_HABIT' : 'MISSING_CLI_CAPABILITY'),
@@ -132,7 +132,7 @@ export function analyzeEvents(events, label = 'session') {
             detail: out.replace(/[\r\n]+/g, ' ').slice(0, 180)
           });
         } else {
-          const missMatches = out.match(/## peek [^\n]+\n\s*\(심볼을 찾지 못했습니다[^\n]*/g);
+          const missMatches = out.match(/## peek [^\n]+\n\s*\((?:symbol not found|심볼을 찾지 못했습니다)[^\n]*/g);
           if (missMatches) {
             for (const mm of missMatches) {
               findings.push({
@@ -153,8 +153,8 @@ export function analyzeEvents(events, label = 'session') {
               });
             }
           }
-          if (/출력 예산\([^)]+\)으로 상위|출력 예산으로 본문 축약|최다 매칭 파일:/.test(out)) {
-            const hint = (out.match(/(?:# refs[^\n]+|최다 매칭 파일:[^\n]+|출력 예산으로[^\n]+)/) || ['truncated'])[0];
+          if (/showing top \d+ lines|truncated for output budget|top matching file:|출력 예산\([^)]+\)으로 상위|출력 예산으로 본문 축약|최다 매칭 파일:/.test(out)) {
+            const hint = (out.match(/(?:# refs[^\n]+|top matching file:[^\n]+|truncated for output budget[^\n]+|최다 매칭 파일:[^\n]+|출력 예산으로[^\n]+)/) || ['truncated'])[0];
             findings.push({
               idx: ev.idx,
               bucket: 'RANKING_BUDGET_CAP',
@@ -162,7 +162,7 @@ export function analyzeEvents(events, label = 'session') {
               detail: hint.slice(0, 180)
             });
           }
-          if (sub === 'refs' && /:\s*0줄\s*\(0개 파일\)/.test(out) && /-E|--regex/.test(cmd)) {
+          if (sub === 'refs' && /:\s*0\s*(?:lines\s*\(0 files\)|줄\s*\(0개 파일\))/.test(out) && /-E|--regex/.test(cmd)) {
             findings.push({
               idx: ev.idx,
               bucket: 'AGENT_HABIT',
@@ -176,10 +176,10 @@ export function analyzeEvents(events, label = 'session') {
         let bucket = 'AGENT_HABIT';
         let reason = 'shell search without prior mousepeek failure';
         if (lastMp && i - lastMp.pos <= 3) {
-          if (/찾지 못했|0줄/.test(lastMp.out)) {
+          if (/symbol not found|0 lines|찾지 못했|0줄/.test(lastMp.out)) {
             bucket = 'PARSER_QUERY_MISS';
             reason = `shell search fallback after empty ${lastMp.sub}`;
-          } else if (/출력 예산|상한|축약/.test(lastMp.out)) {
+          } else if (/output budget|showing top|truncated|출력 예산|상한|축약/.test(lastMp.out)) {
             bucket = 'RANKING_BUDGET_CAP';
             reason = `shell search fallback after truncated ${lastMp.sub}`;
           } else if (lastMp.exitCode !== 0) {
@@ -201,10 +201,10 @@ export function analyzeEvents(events, label = 'session') {
       let reason = `raw read_file (${ev.end ? (ev.end - ev.start + 1) + ' lines' : 'full'})`;
       if (lastMp && i - lastMp.pos <= 3) {
         const base = path.basename(p);
-        if (lastMp.out.includes(base) && /출력 예산|축약|상한/.test(lastMp.out)) {
+        if (lastMp.out.includes(base) && /output budget|truncated|showing top|출력 예산|축약|상한/.test(lastMp.out)) {
           bucket = 'RANKING_BUDGET_CAP';
           reason = `read_file after ${lastMp.sub} truncated ${base}`;
-        } else if (/찾지 못했/.test(lastMp.out)) {
+        } else if (/symbol not found|찾지 못했/.test(lastMp.out)) {
           bucket = 'PARSER_QUERY_MISS';
           reason = `read_file after ${lastMp.sub} missed symbol`;
         }
