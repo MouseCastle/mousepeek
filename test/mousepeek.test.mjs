@@ -2,10 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { analyzeFile, disposeAst, ensureLanguage, enclosingSymbol } from '../tools/_ast.mjs';
+import { analyzeEvents } from '../eval/analyze-bypasses.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -42,9 +46,11 @@ describe('Edge-case regression fixtures (AST + .scm + macro masker)', () => {
   it('C++: extracts single-line template static method, macro-exported final class, and blocks Doxygen phantom methods', async () => {
     const res = await analyzeFile('cpp_template_and_macros.hpp', readFix('cpp_template_and_macros.hpp'));
     assert.ok(res.symbols.some(s => s.qualname === 'demo::BaseAlgo::load'), 'missing demo::BaseAlgo::load');
-    assert.ok(res.symbols.some(s => s.qualname === 'demo::FastDetector'), 'missing demo::FastDetector');
+    const fd = res.symbols.find(s => s.qualname === 'demo::FastDetector');
+    const impl = res.symbols.find(s => s.qualname === 'demo::ImplDetector');
+    assert.ok(fd && fd.bases?.includes('BaseAlgo'), 'missing FastDetector : BaseAlgo inheritance');
+    assert.ok(impl && impl.bases?.includes('FastDetector'), 'missing ImplDetector : FastDetector inheritance');
     assert.ok(res.symbols.some(s => s.qualname === 'demo::FastDetector::read'), 'missing demo::FastDetector::read');
-    assert.ok(res.symbols.some(s => s.qualname === 'demo::ImplDetector'), 'missing demo::ImplDetector (trailing FINAL macro)');
     assert.ok(res.symbols.some(s => s.qualname === 'demo::ImplDetector::write'), 'missing demo::ImplDetector::write');
     assert.ok(!res.symbols.some(s => s.name === 'fsRead'), 'Doxygen @code leaked phantom fsRead');
     assert.equal(res.uncertainty.errors, 0, 'macro-masked header should parse with 0 ERROR nodes');
@@ -73,6 +79,7 @@ describe('Edge-case regression fixtures (AST + .scm + macro masker)', () => {
     assert.ok(h && m && c && a);
     assert.equal(h.end_line, h.line, '1-line def must not swallow next function');
     assert.ok(c.end_line < a.line, 'attribute-only class must close before next function');
+    assert.deepEqual(c.bases, ['BaseCtx', 'TrackMixin']);
     assert.equal(m.doc, 'Runs helper_one safely.');
     // Docstring (line 1, 6) and comment (line 7) must not contain helper_one in codeLines, call line (8) must
     assert.ok(!res.codeLines[0].includes('helper_one'), 'module docstring leaked');
@@ -88,17 +95,21 @@ describe('Edge-case regression fixtures (AST + .scm + macro masker)', () => {
     assert.ok(rs[0].end_line < rs[1].line && rs[1].end_line < rs[2].line);
   });
 
-  it('TypeScript: extracts exported async generic arrow function, class method, calls, and imports', async () => {
+  it('TypeScript: extracts exported async generic arrow function, class inheritance, method, calls, and imports', async () => {
     const res = await analyzeFile('ts_arrow_generics.ts', readFix('ts_arrow_generics.ts'));
     assert.ok(res.symbols.some(s => s.name === 'fetchRecord'));
+    const cls = res.symbols.find(s => s.qualname === 'AuthService');
+    assert.ok(cls && cls.bases?.includes('BaseService') && cls.bases?.includes('IRefreshable'));
     assert.ok(res.symbols.some(s => s.qualname === 'AuthService::refresh'));
     assert.ok(res.imports.some(i => i.text === './client'));
     assert.ok(res.calls.some(c => c.name === 'fetchRecord'));
   });
 
-  it('Rust: resolves impl<T> where method qualname and flags macro_invocation uncertainty', async () => {
+  it('Rust: resolves impl<T> Trait for Type where method qualname and flags macro_invocation uncertainty', async () => {
     const res = await analyzeFile('rust_impl_where_macro.rs', readFix('rust_impl_where_macro.rs'));
     assert.ok(res.symbols.some(s => s.qualname === 'Engine::run'));
+    const implSym = res.symbols.find(s => s.kind === 'impl' && s.name === 'Engine');
+    assert.ok(implSym && implSym.bases?.some(b => b.includes('Handler')));
     assert.ok(res.imports.some(i => i.text.includes('std::fmt::Debug')));
     assert.ok(res.uncertainty.macros >= 1, 'expected macro_invocation uncertainty for println!');
   });
@@ -130,24 +141,70 @@ describe('CLI end-to-end smoke tests on edge-case fixtures', () => {
     assert.match(startOut, /cpp_template_and_macros\.hpp/);
     assert.match(startOut, /py_oneline_span\.py/);
 
-    const skelOut = runCli(['find', 'skeleton', '--root', FIX_DIR, '--session', 't1', '--no-inline', 'py_oneline_span.py', 'cpp_template_out_of_line.cpp'], env);
+    const skelOut = runCli(['find', 'skeleton', '--root', FIX_DIR, '--session', 't1', '--no-inline', 'py_oneline_span.py', 'cpp_template_and_macros.hpp', 'cpp_template_out_of_line.cpp'], env);
     assert.match(skelOut, /helper_one/);
+    assert.match(skelOut, /demo::FastDetector : BaseAlgo/);
+    assert.match(skelOut, /SmallCtx : BaseCtx, TrackMixin/);
     assert.match(skelOut, /# uncertainty:/);
 
     const bodyOut = runCli(['find', 'body', '--root', FIX_DIR, '--session', 't1', 'doc_sections.md#Storage Layer'], env);
     assert.match(bodyOut, /Details about storage layout/);
 
-    const peekOut = runCli(['peek', '--root', FIX_DIR, 'AuthService::refresh'], env);
+    const peekOut = runCli(['peek', '--root', FIX_DIR, 'AuthService', 'AuthService::refresh'], env);
+    assert.match(peekOut, /\[class : BaseService, IRefreshable\]/);
     assert.match(peekOut, /AuthService::refresh/);
     assert.match(peekOut, /fetchRecord/);
     assert.match(peekOut, /# imports/);
 
     const refsOut = runCli(['refs', '--root', FIX_DIR, '--code-only', 'helper_one'], env);
-    // Only def (line 3) and call (line 8) should match; docstring (1, 6) and comment (7) excluded by AST!
     assert.match(refsOut, /py_oneline_span\.py:3/);
     assert.match(refsOut, /py_oneline_span\.py:8/);
     assert.doesNotMatch(refsOut, /py_oneline_span\.py:1\b/);
     assert.doesNotMatch(refsOut, /py_oneline_span\.py:6\b/);
     assert.doesNotMatch(refsOut, /py_oneline_span\.py:7\b/);
+  });
+
+  it('handles 6 concurrent multi-agent processes safely without locks or daemons', async () => {
+    const env = { ...process.env, MOUSEPEEK_STATE_DIR: tmpState };
+    const tasks = [
+      ['peek', '--root', FIX_DIR, 'BaseAlgo::load'],
+      ['peek', '--root', FIX_DIR, 'AuthService::refresh'],
+      ['peek', '--root', FIX_DIR, 'Engine::run'],
+      ['peek', '--root', FIX_DIR, 'Server::Handle'],
+      ['refs', '--root', FIX_DIR, '--code-only', 'write'],
+      ['find', 'start', '--root', FIX_DIR, '--session', 'parallel-agent', 'BaseAlgo']
+    ];
+    const results = await Promise.all(
+      tasks.map(args => execFileAsync(process.execPath, [CLI_PATH, ...args], { env, encoding: 'utf8' }))
+    );
+    assert.equal(results.length, 6);
+    assert.match(results[0].stdout, /demo::BaseAlgo::load/);
+    assert.match(results[1].stdout, /AuthService::refresh/);
+    assert.match(results[2].stdout, /Engine::run/);
+    assert.match(results[3].stdout, /Server::Handle/);
+    // Verify shared ast-cache.json is valid JSON after concurrent writes
+    const dirs = fs.readdirSync(tmpState);
+    const cacheFile = path.join(tmpState, dirs[0], 'ast-cache.json');
+    const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    assert.ok(parsed.files && Object.keys(parsed.files).length >= 3);
+  });
+});
+
+describe('Offline 4-way BypassGuard analyzer', () => {
+  it('routes findings into PARSER_QUERY_MISS, RANKING_BUDGET_CAP, MISSING_CLI_CAPABILITY, and AGENT_HABIT', () => {
+    const events = [
+      { idx: 1, kind: 'read_file', path: 'mousepeek/rules/workflows/locate.md', start: 1, end: 56 },
+      { idx: 2, kind: 'run_command', cmd: 'node mousepeek.mjs peek Foo::bar', out: '## peek Foo::bar\n  (심볼을 찾지 못했습니다)', exitCode: 0 },
+      { idx: 3, kind: 'run_command', cmd: 'rg "Foo::bar" src/', out: 'src/foo.cpp:10', exitCode: 0 },
+      { idx: 4, kind: 'run_command', cmd: 'node mousepeek.mjs refs write', out: '# refs write: 200줄 | 출력 예산(8500자)으로 상위 50줄만 표시', exitCode: 0 },
+      { idx: 5, kind: 'run_command', cmd: 'node mousepeek.mjs find body a b', out: 'body는 이번 찾기에서 3번까지입니다(base 모드).', exitCode: 2 },
+      { idx: 6, kind: 'run_command', cmd: 'node mousepeek.mjs refs -E "bad["', out: '잘못된 정규식 패턴', exitCode: 2 },
+      { idx: 7, kind: 'read_file', path: 'src/other.cpp', start: 1, end: 40 }
+    ];
+    const res = analyzeEvents(events, 'synthetic');
+    assert.equal(res.counts.PARSER_QUERY_MISS, 2);
+    assert.equal(res.counts.RANKING_BUDGET_CAP, 2);
+    assert.equal(res.counts.MISSING_CLI_CAPABILITY, 0);
+    assert.equal(res.counts.AGENT_HABIT, 2);
   });
 });

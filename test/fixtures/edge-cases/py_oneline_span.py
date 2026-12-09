@@ -8,7 +8,7 @@ def main_runner(y: int) -> int:
     val = helper_one(y)
     return val * 2
 
-class SmallCtx:
+class SmallCtx(BaseCtx, TrackMixin):
     flag: bool = True
 
 def after_class(z: int) -> int:

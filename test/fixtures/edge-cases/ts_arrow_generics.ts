@@ -5,7 +5,7 @@ export const fetchRecord = async <T>(id: string): Promise<T> => {
   return c.get<T>(id);
 };
 
-export class AuthService {
+export class AuthService extends BaseService implements IRefreshable {
   async refresh(token: string): Promise<string> {
     return fetchRecord<string>(token);
   }

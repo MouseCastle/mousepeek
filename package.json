@@ -22,6 +22,7 @@
   },
   "scripts": {
     "test": "node --test test/mousepeek.test.mjs",
+    "eval:bypasses": "node eval/analyze-bypasses.mjs",
     "export:skill": "node export/export-skill.mjs",
     "export:antigravity": "node export/export-plugin.mjs --target antigravity",
     "export:claude": "node export/export-plugin.mjs --target claude"

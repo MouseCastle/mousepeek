@@ -374,6 +374,66 @@ function maskSkipSpans(rawLines, skipSpans) {
   return chars.map(a => a.join(''));
 }
 
+function extractBases(node, langKey) {
+  if (!node) return [];
+  const cleanType = (raw) => raw
+    .replace(/\b(?:public|private|protected|virtual|extends|implements)\b/g, '')
+    .replace(/\(.*\)$/s, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const out = [];
+  const pushClean = (raw) => {
+    const t = cleanType(raw);
+    if (t && t !== 'object' && !out.includes(t)) out.push(t);
+  };
+
+  if (langKey === 'cpp') {
+    const bc = node.namedChildren.find(c => c.type === 'base_class_clause');
+    if (bc) {
+      const inner = bc.text.replace(/^:\s*/, '');
+      for (const seg of inner.split(',')) pushClean(seg);
+    }
+  } else if (langKey === 'python') {
+    const sc = node.childForFieldName('superclasses');
+    if (sc) {
+      for (let i = 0; i < sc.namedChildCount; i++) {
+        const ch = sc.namedChild(i);
+        if (ch.type !== 'keyword_argument') pushClean(ch.text);
+      }
+    }
+  } else if (langKey === 'typescript' || langKey === 'tsx' || langKey === 'javascript') {
+    const heritage = node.namedChildren.find(c => c.type === 'class_heritage');
+    if (heritage) {
+      for (let i = 0; i < heritage.namedChildCount; i++) {
+        const clause = heritage.namedChild(i);
+        const stripped = clause.text.replace(/^(?:extends|implements)\s+/, '');
+        for (const seg of stripped.split(',')) pushClean(seg);
+      }
+    }
+  } else if (langKey === 'java') {
+    const sup = node.childForFieldName('superclass');
+    if (sup) pushClean(sup.text);
+    const ifaces = node.childForFieldName('interfaces');
+    if (ifaces) {
+      for (const seg of ifaces.text.replace(/^implements\s+/, '').split(',')) pushClean(seg);
+    }
+  } else if (langKey === 'c_sharp') {
+    const bases = node.childForFieldName('bases');
+    if (bases) {
+      for (const seg of bases.text.replace(/^:\s*/, '').split(',')) pushClean(seg);
+    }
+  } else if (langKey === 'kotlin') {
+    for (const ch of node.namedChildren) {
+      if (ch.type === 'delegation_specifier') pushClean(ch.text);
+    }
+  } else if (langKey === 'rust' && node.type === 'impl_item') {
+    const tr = node.childForFieldName('trait');
+    if (tr) pushClean(tr.text);
+  }
+  return out.slice(0, 4);
+}
+
 function mapDefKind(capName, chain, langKey) {
   if (capName === 'def.class') return 'class';
   if (capName === 'def.struct') return 'struct';
@@ -381,6 +441,7 @@ function mapDefKind(capName, chain, langKey) {
   if (capName === 'def.interface') return 'interface';
   if (capName === 'def.trait') return 'trait';
   if (capName === 'def.type') return 'type';
+  if (capName === 'def.impl') return 'impl';
   if (capName === 'def.method' || capName === 'def.method_decl') return 'method';
   if (capName === 'def.arrow') return 'func';
   if (capName === 'def.func' || capName === 'def.decl_fn') {
@@ -551,7 +612,7 @@ export async function analyzeFile(relPath, text, { includeCodeLines = false } = 
         }
         continue;
       }
-      if (!cname.startsWith('def.') || cname === 'def.name' || cname === 'def.decl') continue;
+      if (!cname.startsWith('def.') || cname === 'def.name' || cname === 'def.decl' || cname === 'def.impl_trait') continue;
 
       let rawName = '';
       if (cname === 'def.func' || cname === 'def.method_decl' || cname === 'def.decl_fn') {
@@ -566,6 +627,8 @@ export async function analyzeFile(relPath, text, { includeCodeLines = false } = 
       } else if (cname === 'def.arrow') {
         const vd = n.namedChild(0);
         rawName = vd?.childForFieldName('name')?.text || '';
+      } else if (cname === 'def.impl') {
+        rawName = n.childForFieldName('type')?.text?.replace(/<.*>$/, '').replace(/\s+/g, '') || '';
       } else if (langKey === 'kotlin' && (cname === 'def.class')) {
         const id = n.namedChildren.find(c => c.type === 'type_identifier');
         rawName = id ? id.text : '';
@@ -593,11 +656,16 @@ export async function analyzeFile(relPath, text, { includeCodeLines = false } = 
       const line = n.startPosition.row + 1;
       const end_line = Math.max(line, n.endPosition.row + 1);
       const doc = langKey === 'python' ? extractPythonDocstring(n) : '';
+      const bases = (kind === 'class' || kind === 'struct' || kind === 'interface' || kind === 'impl')
+        ? extractBases(n, langKey)
+        : [];
 
-      const key = `${line}:${qualname}`;
+      const key = `${line}:${kind}:${qualname}`;
       if (!seenSym.has(key)) {
         seenSym.set(key, symbols.length);
-        symbols.push({ kind, name: shortName, qualname, line, end_line, doc });
+        const symObj = { kind, name: shortName, qualname, line, end_line, doc };
+        if (bases.length) symObj.bases = bases;
+        symbols.push(symObj);
       }
     }
 

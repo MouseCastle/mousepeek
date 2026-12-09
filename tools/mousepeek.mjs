@@ -381,10 +381,19 @@ function loadState(root, session = 'default') {
   }
 }
 
+function writeAtomicJson(filePath, payload) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, payload, 'utf8');
+    fs.renameSync(tmp, filePath);
+  } catch {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  }
+}
+
 function saveState(root, state, session = 'default') {
-  const file = stateFile(root, session);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(state, null, 2) + '\n', 'utf8');
+  writeAtomicJson(stateFile(root, session), JSON.stringify(state, null, 2) + '\n');
 }
 
 class LazyAstCache {
@@ -457,8 +466,18 @@ class LazyAstCache {
   flush() {
     if (!this.dirty) return;
     try {
-      fs.mkdirSync(path.dirname(this.cachePath), { recursive: true });
-      fs.writeFileSync(this.cachePath, JSON.stringify(this.disk), 'utf8');
+      // Lock-free merge-on-flush: blend with any entries written concurrently by peer agents
+      let mergedFiles = {};
+      try {
+        const latest = JSON.parse(fs.readFileSync(this.cachePath, 'utf8'));
+        if (latest && latest.version === CACHE_SCHEMA_VERSION && latest.files) {
+          mergedFiles = { ...latest.files };
+        }
+      } catch {
+        // first write or transient concurrent replace
+      }
+      Object.assign(mergedFiles, this.disk.files);
+      writeAtomicJson(this.cachePath, JSON.stringify({ version: CACHE_SCHEMA_VERSION, files: mergedFiles }));
       this.dirty = false;
     } catch {
       // best-effort persistence
@@ -720,8 +739,9 @@ async function cmdFindSkeleton(root, files, { noInline = false, session = 'defau
           let shown = 0;
           for (const sym of symbols) {
             const span = sym.end_line > sym.line ? `${sym.line}-${sym.end_line}` : String(sym.line);
+            const bases = Array.isArray(sym.bases) && sym.bases.length ? ` : ${sym.bases.join(', ')}` : '';
             const note = sym.doc ? `  — ${sym.doc}` : '';
-            const row = `  ${span.padStart(11)}  ${sym.kind.padEnd(9)} ${sym.qualname}${note}`;
+            const row = `  ${span.padStart(11)}  ${sym.kind.padEnd(9)} ${sym.qualname}${bases}${note}`;
             if (used + row.length + 1 > fileBudget - 180 && shown >= 8) break;
             outLines.push(row);
             used += row.length + 1;
@@ -1271,7 +1291,8 @@ async function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = nul
         ? `  (선언 ${declPeer.rel}:${declPeer.sym.line})`
         : '';
 
-      pushLine(`\n## ${sym.qualname}  ${rel}:${sym.line}-${sym.end_line}  [${sym.kind}]${declNote}`);
+      const baseTag = Array.isArray(sym.bases) && sym.bases.length ? ` : ${sym.bases.join(', ')}` : '';
+      pushLine(`\n## ${sym.qualname}  ${rel}:${sym.line}-${sym.end_line}  [${sym.kind}${baseTag}]${declNote}`);
 
       const fileInfo = await cache.get(rel);
       const fileSyms = fileInfo.symbols || [];

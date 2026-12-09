@@ -58,7 +58,7 @@ node tools/mousepeek.mjs changed --root /path/to/repo
 | **워크플로우 규칙** | [`rules/workflows/`](./rules/workflows/) | 3걸음 한정 탐색([`locate.md`](./rules/workflows/locate.md)), 수정·사후 검증([`edit-verify.md`](./rules/workflows/edit-verify.md)), 리팩토링 경계([`refactor-scope.md`](./rules/workflows/refactor-scope.md)) |
 | **백엔드 매핑** | [`rules/backends/`](./rules/backends/) | 기본 도구 병렬 배칭([`native-tools.md`](./rules/backends/native-tools.md)), CLI 가속([`cli-accelerated.md`](./rules/backends/cli-accelerated.md)) |
 | **타겟 AST CLI · 쿼리** | [`tools/`](./tools/), [`queries/`](./queries/) | 2단계 타겟 AST CLI([`mousepeek.mjs`](./tools/mousepeek.mjs)), 지연 로딩 AST 엔진([`_ast.mjs`](./tools/_ast.mjs)), 11개 언어 선언적 쿼리([`queries/*.scm`](./queries/)) |
-| **회귀 테스트** | [`test/`](./test/) | 11개 언어 쿼리 컴파일 및 엣지 케이스 합성 픽스처 검증([`mousepeek.test.mjs`](./test/mousepeek.test.mjs)) |
+| **회귀 테스트 · 오프라인 분석** | [`test/`](./test/), [`eval/`](./eval/) | 11개 언어 쿼리·동시성 회귀 테스트([`mousepeek.test.mjs`](./test/mousepeek.test.mjs)) 및 4분류 우회 분석기([`analyze-bypasses.mjs`](./eval/analyze-bypasses.mjs)) |
 | **템플릿 · 체크리스트** | [`templates/`](./templates/), [`checklists/`](./checklists/) | 3종 수정 범위 목록([`scope-plan.md`](./templates/scope-plan.md)), 선택형 설정([`mousepeek.toml`](./templates/mousepeek.toml)), 완료 점검([`edit-gate.md`](./checklists/edit-gate.md)) |
 | **패키징 · 배포** | [`export/`](./export/README.md) | SSOT 원본을 Skill(`SKILL.md`) · Plugin(`plugin.json`) 번들로 변환하고 링크·구문 자동 검증 |
 
@@ -99,8 +99,10 @@ mousepeek/
 ├── queries/
 │   └── *.scm                        # 11개 언어 선언적 심볼·호출·임포트·불확실성 쿼리
 ├── test/
-│   ├── mousepeek.test.mjs           # `npm test` 쿼리 컴파일 및 엣지 케이스 회귀 테스트
+│   ├── mousepeek.test.mjs           # `npm test` 쿼리 컴파일·동시성·엣지 케이스 회귀 테스트
 │   └── fixtures/edge-cases/         # 익명화 합성 회귀 픽스처
+├── eval/
+│   └── analyze-bypasses.mjs         # `npm run eval:bypasses` 오프라인 4분류 우회 분석기
 ├── templates/
 │   ├── scope-plan.md                # 수정 범위 3종 목록 포맷
 │   └── mousepeek.toml               # 선택형 프로젝트 오버라이드 설정 틀

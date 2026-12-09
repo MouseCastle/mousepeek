@@ -11,6 +11,10 @@
 (type_item
   name: (type_identifier) @def.name) @def.type
 
+(impl_item
+  trait: (_) @def.impl_trait
+  type: (_) @def.name) @def.impl
+
 (function_item
   name: (identifier) @def.name) @def.func
 
