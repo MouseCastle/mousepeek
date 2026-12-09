@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * mousepeek — Zero-config, deterministic bounded-step code navigation CLI.
+ * mousepeek — Bounded 3-step code navigation & symbol-diff CLI
+ * powered by a single lazy-loaded Tree-sitter AST engine (`web-tree-sitter` + `queries/*.scm`).
  *
  * Commands:
  *   mousepeek find start [--root DIR] [--base|--wide] [--session ID] [WORD...]
@@ -11,11 +12,11 @@
  *   mousepeek refs [--root DIR] [--path|-p DIR|FILE] [--exclude|-x SUBSTR] [--code-only] [--no-tests|--product-only] [--and] [--regex|-E] [--limit N] [--substring] [-i|--ignore-case] WORD...
  *   mousepeek changed [--root DIR] [--base-ref REF]
  *
- * Design goals:
- *   - Zero external dependencies (Node.js 18+ built-ins only)
- *   - Zero pollution of target repositories (find state & symbol cache live in OS temp dir)
- *   - Budget-driven output compression (`start` tree cap, `skeleton` short-file inline, `peek`/`refs`/`body` char cap)
- *   - Live-reads files for `refs`, `peek` callers, and `changed` so answers are never stale
+ * Design:
+ *   - Targeted 2-stage AST: fast lexical prefilter (`git grep -l` / JS fallback) -> lazy Tree-sitter AST
+ *     parse ONLY on matched candidate files (never indexes the whole repository in WASM).
+ *   - Zero pollution of target repositories (session state & incremental per-file cache live in OS temp dir).
+ *   - Honest uncertainty: surfaces AST `ERROR` and macro counts with `refs` cross-check hints.
  */
 import crypto from 'crypto';
 import fs from 'fs';
@@ -23,27 +24,44 @@ import os from 'os';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import {
+  analyzeFile,
+  disposeAst,
   enclosingSymbol,
-  extractSymbols,
   findMarkdownSection,
   isCodeFile,
-  isSupportedFile,
-  stripCodeLines
-} from './_extractors.mjs';
+  isSupportedFile
+} from './_ast.mjs';
 
 const MODES = {
   base: { skeleton: 10, body: 15, skeletonRounds: 2, bodyRounds: 3 },
   wide: { skeleton: 20, body: 30, skeletonRounds: 4, bodyRounds: 5 }
 };
-const WORD_FILES = 20;
 const LISTED_DOCS = 30;
 const BODY_LINES = 160;
-const INLINE_SHORT_LINES = 80;    // Inline short files directly in skeleton to avoid an extra body round-trip
-const TREE_CHAR_BUDGET = 4800;    // Auto-switch to depth-2 adaptive tree above this character budget
+const INLINE_SHORT_LINES = 80;
+const TREE_CHAR_BUDGET = 4800;
 const MAX_PEEK_TARGETS = 15;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const CACHE_SCHEMA_VERSION = 4;
-const OUTPUT_MAX_CHARS = 8500;    // Hard stdout budget so batched/verbose outputs stay under host truncation
+const CACHE_SCHEMA_VERSION = (() => {
+  const h = crypto.createHash('sha1').update('v6');
+  try {
+    const toolsDir = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+    const astPath = path.join(toolsDir, '_ast.mjs');
+    if (fs.existsSync(astPath)) h.update(fs.readFileSync(astPath));
+    for (const qDir of [path.resolve(toolsDir, '..', 'queries'), path.join(toolsDir, 'queries')]) {
+      if (!fs.existsSync(qDir)) continue;
+      for (const f of fs.readdirSync(qDir).filter(x => x.endsWith('.scm')).sort()) {
+        h.update(f);
+        h.update(fs.readFileSync(path.join(qDir, f)));
+      }
+      break;
+    }
+  } catch { /* fallback to base version */ }
+  return `6-${h.digest('hex').slice(0, 10)}`;
+})();
+const OUTPUT_MAX_CHARS = 8500;
+const MAX_TARGETED_DEF_FILES = 90;
+const MAX_CALLER_AST_FILES = 60;
 
 const GENERATED_FILE_RE = /(?:^|\/)(?:.*\.(?:pb|generated|gen|g|min)\.[^/]+|.*(?:_generated|_pb2)\.[^/]+)$/i;
 
@@ -243,21 +261,101 @@ function collectFiles(root, cfg) {
   return result;
 }
 
+const textMemo = new Map();
 function readText(root, rel) {
+  const full = path.join(root, rel);
+  if (textMemo.has(full)) return textMemo.get(full);
   try {
-    const buf = fs.readFileSync(path.join(root, rel));
+    const buf = fs.readFileSync(full);
     const checkLen = Math.min(buf.length, 8192);
     for (let i = 0; i < checkLen; i++) {
-      if (buf[i] === 0) return null; // binary
+      if (buf[i] === 0) {
+        textMemo.set(full, null);
+        return null;
+      }
     }
-    return buf.toString('utf8');
+    const str = buf.toString('utf8');
+    textMemo.set(full, str);
+    return str;
   } catch {
     return null;
   }
 }
 
 // ---------------------------------------------------------------------------
-// Out-of-tree state & mtime/size-keyed symbol cache (OS temp dir)
+// Fast Stage-1 lexical prefilter (`git grep -l -I --untracked`, fallback JS)
+// ---------------------------------------------------------------------------
+
+function gitGrepMatchingFiles(root, words, { wordBoundary = true, ignoreCase = false, andMode = false, paths = [] } = {}) {
+  if (!words.length) return null;
+  const runSingle = (w) => {
+    const args = ['grep', '-l', '-I', '--untracked', '-F'];
+    if (wordBoundary && /^\w+$/.test(w)) args.push('-w');
+    if (ignoreCase) args.push('-i');
+    args.push('--', w);
+    if (paths.length) args.push(...paths);
+    const res = spawnSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+    // exit 0 = matches found, exit 1 = valid git repo with 0 matches, exit 128+ = not a git repo / error
+    if (res.error || (res.status !== 0 && res.status !== 1)) return null;
+    const set = new Set();
+    for (const ln of (res.stdout || '').split(/\r?\n/)) {
+      if (ln) set.add(ln.replace(/\\/g, '/'));
+    }
+    return set;
+  };
+
+  if (andMode && words.length > 1) {
+    let acc = null;
+    for (const w of words) {
+      const cur = runSingle(w);
+      if (cur === null) return null;
+      if (acc === null) acc = cur;
+      else {
+        for (const f of [...acc]) {
+          if (!cur.has(f)) acc.delete(f);
+        }
+      }
+      if (acc.size === 0) return acc;
+    }
+    return acc;
+  }
+
+  // OR mode: single `git grep` call with multiple `-e` patterns
+  const args = ['grep', '-l', '-I', '--untracked', '-F'];
+  if (wordBoundary && words.every(w => /^\w+$/.test(w))) args.push('-w');
+  if (ignoreCase) args.push('-i');
+  for (const w of words) args.push('-e', w);
+  if (paths.length) args.push('--', ...paths);
+  const res = spawnSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+  if (res.error || (res.status !== 0 && res.status !== 1)) return null;
+  const out = new Set();
+  for (const ln of (res.stdout || '').split(/\r?\n/)) {
+    if (ln) out.add(ln.replace(/\\/g, '/'));
+  }
+  return out;
+}
+
+function prefilterFiles(root, allowedFiles, words, opts = {}) {
+  const fromGit = gitGrepMatchingFiles(root, words, opts);
+  if (fromGit !== null) {
+    return allowedFiles.filter(rel => fromGit.has(rel));
+  }
+  // Non-git fallback: fast JS substring/word scan
+  const flags = opts.ignoreCase ? 'i' : '';
+  const regexes = words.map(w => {
+    const esc = escapeRegExp(w);
+    if (opts.wordBoundary && /^\w+$/.test(w)) return new RegExp(`\\b${esc}\\b`, flags);
+    return new RegExp(esc, flags);
+  });
+  return allowedFiles.filter(rel => {
+    const txt = readText(root, rel);
+    if (txt === null) return false;
+    return opts.andMode ? regexes.every(r => r.test(txt)) : regexes.some(r => r.test(txt));
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Out-of-tree state & lazy per-file incremental AST cache (OS temp dir)
 // ---------------------------------------------------------------------------
 
 function repoStateDir(root) {
@@ -272,7 +370,7 @@ function stateFile(root, session = 'default') {
 }
 
 function symCacheFile(root) {
-  return path.join(repoStateDir(root), 'symcache.json');
+  return path.join(repoStateDir(root), 'ast-cache.json');
 }
 
 function loadState(root, session = 'default') {
@@ -289,66 +387,83 @@ function saveState(root, state, session = 'default') {
   fs.writeFileSync(file, JSON.stringify(state, null, 2) + '\n', 'utf8');
 }
 
-/**
- * Load or incrementally update per-file symbol cache in OS temp dir.
- * Uses (mtimeMs, size) fingerprint per file so unchanged files are never re-parsed.
- */
-function loadSymbolIndex(root, files) {
-  const cachePath = symCacheFile(root);
-  let rawCache = { version: CACHE_SCHEMA_VERSION, files: {} };
-  try {
-    const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-    if (parsed && parsed.version === CACHE_SCHEMA_VERSION && parsed.files) {
-      rawCache = parsed;
-    }
-  } catch {
-    // start fresh
-  }
-
-  const nextFiles = {};
-  const byName = new Map(); // short name -> [{ rel, sym }]
-  let dirty = false;
-
-  for (const rel of files) {
-    if (!isCodeFile(rel)) continue;
-    let st;
+class LazyAstCache {
+  constructor(root) {
+    this.root = root;
+    this.cachePath = symCacheFile(root);
+    this.disk = { version: CACHE_SCHEMA_VERSION, files: {} };
+    this.mem = new Map(); // rel -> full analyzeFile result (including codeLines when computed)
+    this.dirty = false;
     try {
-      st = fs.statSync(path.join(root, rel));
-    } catch {
-      continue;
-    }
-    const sig = `${Math.trunc(st.mtimeMs)}:${st.size}`;
-    const prev = rawCache.files[rel];
-    let syms;
-    if (prev && prev.sig === sig && Array.isArray(prev.syms)) {
-      syms = prev.syms;
-    } else {
-      const text = readText(root, rel);
-      syms = text !== null ? extractSymbols(rel, text) : [];
-      dirty = true;
-    }
-    nextFiles[rel] = { sig, syms };
-    for (const sym of syms) {
-      if (!byName.has(sym.name)) byName.set(sym.name, []);
-      byName.get(sym.name).push({ rel, sym });
-      const baseName = sym.name.includes('<') ? sym.name.split('<')[0] : null;
-      if (baseName && baseName !== sym.name) {
-        if (!byName.has(baseName)) byName.set(baseName, []);
-        byName.get(baseName).push({ rel, sym });
+      const parsed = JSON.parse(fs.readFileSync(this.cachePath, 'utf8'));
+      if (parsed && parsed.version === CACHE_SCHEMA_VERSION && parsed.files) {
+        this.disk = parsed;
       }
-    }
-  }
-
-  if (dirty || Object.keys(rawCache.files).length !== Object.keys(nextFiles).length) {
-    try {
-      fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-      fs.writeFileSync(cachePath, JSON.stringify({ version: CACHE_SCHEMA_VERSION, files: nextFiles }), 'utf8');
     } catch {
-      // cache persistence is best-effort
+      // start fresh
     }
   }
 
-  return { files: nextFiles, byName };
+  _fileSig(rel) {
+    try {
+      const st = fs.statSync(path.join(this.root, rel));
+      return `${Math.trunc(st.mtimeMs)}:${st.size}`;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Return cached or freshly parsed AST analysis for a SINGLE file.
+   * Disk cache stores { sig, symbols, calls, imports, uncertainty } (compact, no raw source).
+   * When `includeCodeLines` is true, AST runs live if codeLines aren't already in process memory.
+   */
+  async get(rel, { includeCodeLines = false } = {}) {
+    const cachedMem = this.mem.get(rel);
+    if (cachedMem && (!includeCodeLines || cachedMem.codeLines !== null || !isCodeFile(rel))) {
+      return cachedMem;
+    }
+
+    const sig = this._fileSig(rel);
+    const prev = sig ? this.disk.files[rel] : null;
+    if (!includeCodeLines && prev && prev.sig === sig && Array.isArray(prev.symbols)) {
+      const entry = {
+        symbols: prev.symbols,
+        calls: prev.calls || [],
+        imports: prev.imports || [],
+        uncertainty: prev.uncertainty || { errors: 0, macros: 0, hasError: false },
+        codeLines: null
+      };
+      this.mem.set(rel, entry);
+      return entry;
+    }
+
+    const text = readText(this.root, rel);
+    const res = await analyzeFile(rel, text, { includeCodeLines });
+    this.mem.set(rel, res);
+    if (sig && isCodeFile(rel)) {
+      this.disk.files[rel] = {
+        sig,
+        symbols: res.symbols,
+        calls: res.calls,
+        imports: res.imports,
+        uncertainty: res.uncertainty
+      };
+      this.dirty = true;
+    }
+    return res;
+  }
+
+  flush() {
+    if (!this.dirty) return;
+    try {
+      fs.mkdirSync(path.dirname(this.cachePath), { recursive: true });
+      fs.writeFileSync(this.cachePath, JSON.stringify(this.disk), 'utf8');
+      this.dirty = false;
+    } catch {
+      // best-effort persistence
+    }
+  }
 }
 
 function consumeStep(root, step, items, session = 'default') {
@@ -375,11 +490,26 @@ function escapeRegExp(s) {
 
 function die(msg, code = 2) {
   console.error(msg);
+  disposeAst();
   process.exit(code);
 }
 
+function formatUncertaintyLine(uncertainty, hintTarget = '') {
+  if (!uncertainty) return '';
+  const parts = [];
+  if (uncertainty.errors > 0 || uncertainty.hasError) {
+    parts.push(`AST ERROR ${Math.max(1, uncertainty.errors)}건`);
+  }
+  if (uncertainty.macros > 0) {
+    parts.push(`macro ${uncertainty.macros}건`);
+  }
+  if (!parts.length) return '';
+  const hint = hintTarget ? ` -> 누락 가능 구간은 \`refs ${hintTarget}\` 교차 확인 권장` : ' -> 누락 가능 구간은 `refs` 교차 확인 권장';
+  return `# uncertainty: ${parts.join(' / ')} 감지${hint}`;
+}
+
 // ---------------------------------------------------------------------------
-// find start (with budget-driven adaptive depth-2 tree compression)
+// find start (0 WASM loaded; pure fs + lexical scan + adaptive tree)
 // ---------------------------------------------------------------------------
 
 function renderStandardTree(byDir, testGlobs) {
@@ -399,7 +529,7 @@ function renderStandardTree(byDir, testGlobs) {
 }
 
 function renderAdaptiveTree(byDir, testGlobs, matchedDirs) {
-  const buckets = new Map(); // depth-2 bucket -> { files, dirs, allTest }
+  const buckets = new Map();
   for (const [d, rels] of byDir.entries()) {
     const parts = d === '.' ? ['.'] : d.split('/');
     const key = parts.slice(0, 2).join('/');
@@ -437,7 +567,7 @@ function cmdFindStart(root, cfg, words, modeOverride, session = 'default') {
 
   saveState(root, { mode, skeleton: 0, body: 0 }, session);
   const limit = MODES[mode];
-  console.log(`# mousepeek find start · ${mode} 모드 (skeleton ${limit.skeleton}개/${limit.skeletonRounds}회, body ${limit.body}개/${limit.bodyRounds}회)\n`);
+  console.log(`# mousepeek find start | ${mode} 모드 (skeleton ${limit.skeleton}개/${limit.skeletonRounds}회, body ${limit.body}개/${limit.bodyRounds}회)\n`);
 
   const every = collectFiles(root, cfg);
   const testGlobs = cfg.classify.test;
@@ -448,7 +578,6 @@ function cmdFindStart(root, cfg, words, modeOverride, session = 'default') {
     byDir.get(d).push(rel);
   }
 
-  // Compute keyword hits first so adaptive compression can expand matched product directories
   const hits = words.map(() => new Map());
   const matchedDirs = new Set();
   if (words.length) {
@@ -478,10 +607,10 @@ function cmdFindStart(root, cfg, words, modeOverride, session = 'default') {
 
   const standardTree = renderStandardTree(byDir, testGlobs);
   if (standardTree.length <= TREE_CHAR_BUDGET) {
-    console.log(`## 저장소 구조 (총 ${every.length}개 파일 · ${byDir.size}개 폴더)\n`);
+    console.log(`## 저장소 구조 (총 ${every.length}개 파일, ${byDir.size}개 폴더)\n`);
     console.log(standardTree);
   } else {
-    console.log(`## 저장소 구조 — 자동 압축 (총 ${every.length}개 파일 · ${byDir.size}개 폴더 · 출력 예산 ${TREE_CHAR_BUDGET}자 초과로 깊이 2 요약)\n`);
+    console.log(`## 저장소 구조 — 자동 압축 (총 ${every.length}개 파일, ${byDir.size}개 폴더, 출력 예산 ${TREE_CHAR_BUDGET}자 초과로 깊이 2 요약)\n`);
     console.log(renderAdaptiveTree(byDir, testGlobs, matchedDirs));
   }
 
@@ -521,8 +650,23 @@ function cmdFindStart(root, cfg, words, modeOverride, session = 'default') {
 }
 
 // ---------------------------------------------------------------------------
-// find skeleton (auto-inlines short files <= 80 lines to avoid wasted body turn)
+// find skeleton (targeted AST ONLY on requested files; short files auto-inlined)
 // ---------------------------------------------------------------------------
+
+function formatBodyLines(firstLine, lines, rel, maxLines = BODY_LINES) {
+  const cap = Math.max(1, maxLines);
+  const out = [];
+  const shown = lines.slice(0, cap);
+  for (let i = 0; i < shown.length; i++) {
+    out.push(`${String(firstLine + i).padStart(5)}  ${shown[i]}`);
+  }
+  if (lines.length > cap) {
+    const nextStart = firstLine + cap;
+    const nextEnd = firstLine + lines.length - 1;
+    out.push(`  … ${lines.length - cap}줄 더 있음. 이어서 보려면: body ${rel}:${nextStart}-${nextEnd}`);
+  }
+  return out;
+}
 
 function emitBudgetedBody(firstLine, lines, rel, charBudget, maxLines = BODY_LINES) {
   const formatted = formatBodyLines(firstLine, lines, rel, maxLines);
@@ -545,10 +689,11 @@ function emitBudgetedBody(firstLine, lines, rel, charBudget, maxLines = BODY_LIN
   return out;
 }
 
-function cmdFindSkeleton(root, files, { noInline = false, session = 'default' } = {}) {
+async function cmdFindSkeleton(root, files, { noInline = false, session = 'default' } = {}) {
   const refused = consumeStep(root, 'skeleton', files, session);
   if (refused) die(refused);
 
+  const cache = new LazyAstCache(root);
   let remainingBudget = OUTPUT_MAX_CHARS;
 
   for (let fi = 0; fi < files.length; fi++) {
@@ -567,9 +712,9 @@ function cmdFindSkeleton(root, files, { noInline = false, session = 'default' } 
         outLines.push(...emitBudgetedBody(1, lines, rel, Math.max(600, fileBudget - 80)));
       } else {
         outLines.push(`\n## ${rel}  (${lines.length}줄)`);
-        const symbols = extractSymbols(rel, text);
+        const { symbols, uncertainty } = await cache.get(rel);
         if (!symbols.length) {
-          outLines.push(`  (추출된 선언 없음 · 본문은 \`body ${rel}:1-${Math.min(lines.length, BODY_LINES)}\`)`);
+          outLines.push(`  (추출된 선언 없음 | 본문은 \`body ${rel}:1-${Math.min(lines.length, BODY_LINES)}\`)`);
         } else {
           let used = outLines[0].length + 1;
           let shown = 0;
@@ -577,7 +722,7 @@ function cmdFindSkeleton(root, files, { noInline = false, session = 'default' } 
             const span = sym.end_line > sym.line ? `${sym.line}-${sym.end_line}` : String(sym.line);
             const note = sym.doc ? `  — ${sym.doc}` : '';
             const row = `  ${span.padStart(11)}  ${sym.kind.padEnd(9)} ${sym.qualname}${note}`;
-            if (used + row.length + 1 > fileBudget - 140 && shown >= 8) break;
+            if (used + row.length + 1 > fileBudget - 180 && shown >= 8) break;
             outLines.push(row);
             used += row.length + 1;
             shown++;
@@ -588,16 +733,19 @@ function cmdFindSkeleton(root, files, { noInline = false, session = 'default' } 
             );
           }
         }
+        const uncLine = formatUncertaintyLine(uncertainty, `--path ${rel} <심볼>`);
+        if (uncLine) outLines.push(`  ${uncLine}`);
       }
     }
     const block = outLines.join('\n');
     console.log(block);
     remainingBudget = Math.max(0, remainingBudget - block.length - 1);
   }
+  cache.flush();
 }
 
 // ---------------------------------------------------------------------------
-// Symbol resolution helpers (shared by `find body` and 1-shot `peek`)
+// Targeted 2-stage symbol resolution (lexical prefilter -> AST on matched files)
 // ---------------------------------------------------------------------------
 
 function normalizeSymQuery(query) {
@@ -621,7 +769,6 @@ function matchSymbolRank(sym, query) {
   const qLower = query.toLowerCase();
   if (sym.qualname.toLowerCase() === qLower) return 4;
   if (sym.name.toLowerCase() === qLower) return 5;
-  // Base-name match for C++ template specializations (e.g., query `RGB2Gray` matches `RGB2Gray<float>`)
   if (!query.includes('<') && sym.qualname.includes('<')) {
     const baseQual = stripTemplateArgs(sym.qualname);
     const baseName = stripTemplateArgs(sym.name);
@@ -633,8 +780,20 @@ function matchSymbolRank(sym, query) {
   return 0;
 }
 
-function resolveSymbolTargets(root, item, symIndex) {
-  // File-qualified symbol: file::Symbol
+function candidateFilePriority(rel, testGlobs) {
+  const isTest = matchGlobs(rel, testGlobs);
+  const isGen = GENERATED_FILE_RE.test(rel);
+  const isHeader = /\.(?:h|hpp|hh|hxx|pyi|d\.ts)$/i.test(rel);
+  if (!isTest && !isGen && isHeader) return 0;
+  if (!isTest && !isGen) return 1;
+  if (isTest) return 2;
+  return 3;
+}
+
+async function resolveSymbolTargets(root, cfg, item, allFiles, cache) {
+  const testGlobs = cfg.classify.test;
+
+  // 1) File-qualified symbol: file::Symbol (parses ONLY that 1 file!)
   if (item.includes('::')) {
     const sep = item.indexOf('::');
     const leftNorm = item.slice(0, sep).replace(/\\/g, '/').replace(/^\.\//, '');
@@ -642,50 +801,81 @@ function resolveSymbolTargets(root, item, symIndex) {
     const candidatePath = path.join(root, leftNorm);
     if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()) {
       const query = normalizeSymQuery(right);
-      const cached = symIndex.files[leftNorm];
-      const syms = cached ? cached.syms : extractSymbols(leftNorm, readText(root, leftNorm) || '');
-      const matches = syms
+      const { symbols } = await cache.get(leftNorm);
+      const matches = symbols
         .map(sym => ({ rank: matchSymbolRank(sym, query), rel: leftNorm, sym }))
         .filter(x => x.rank > 0)
         .sort((a, b) => a.rank - b.rank || a.sym.qualname.length - b.sym.qualname.length || a.sym.line - b.sym.line);
-      return { scoped: true, label: `${leftNorm}::${query}`, matches };
+      return { scoped: true, scopedFile: leftNorm, label: `${leftNorm}::${query}`, matches };
     }
   }
 
-  // Repo-wide symbol lookup using symbol index
+  // 2) Repo-wide symbol lookup via Stage-1 lexical prefilter -> Stage-2 targeted AST
   const query = normalizeSymQuery(item);
-  const shortLower = query.split('::').pop().toLowerCase();
-  const shortBaseLower = stripTemplateArgs(shortLower);
-  const qLower = query.toLowerCase();
+  const parts = query.split('::').filter(Boolean);
+  const shortBase = stripTemplateArgs(parts[parts.length - 1] || query);
+  const ownerBase = parts.length >= 2 ? stripTemplateArgs(parts[parts.length - 2]) : '';
+  const codeFiles = allFiles.filter(isCodeFile);
+
+  // If qualified (e.g. `Algorithm::write`), intersect files mentioning BOTH `Algorithm` and `write`!
+  const filterTokens = ownerBase && ownerBase.length >= 2 && ownerBase !== shortBase
+    ? [ownerBase, shortBase]
+    : [shortBase];
+
+  let candidates = prefilterFiles(root, codeFiles, filterTokens, {
+    wordBoundary: true,
+    ignoreCase: false,
+    andMode: filterTokens.length > 1
+  });
+
+  // Fallback to case-insensitive if exact-case found 0 files
+  if (!candidates.length) {
+    candidates = prefilterFiles(root, codeFiles, [shortBase], {
+      wordBoundary: true,
+      ignoreCase: true,
+      andMode: false
+    });
+  }
+
+  candidates.sort((a, b) =>
+    candidateFilePriority(a, testGlobs) - candidateFilePriority(b, testGlobs) || a.localeCompare(b)
+  );
+
+  // Bound AST parse count on ultra-common names while prioritizing headers/product code
+  const toParse = candidates.slice(0, MAX_TARGETED_DEF_FILES);
   const matches = [];
-  for (const [rel, entry] of Object.entries(symIndex.files)) {
-    for (const sym of entry.syms) {
-      const symNameLower = sym.name.toLowerCase();
-      const symBaseLower = stripTemplateArgs(symNameLower);
-      if (symNameLower !== shortLower && symBaseLower !== shortBaseLower && sym.qualname.toLowerCase() !== qLower) continue;
+  for (const rel of toParse) {
+    const { symbols } = await cache.get(rel);
+    for (const sym of symbols) {
       const rank = matchSymbolRank(sym, query);
       if (rank > 0) matches.push({ rank, rel, sym });
     }
   }
+
   matches.sort((a, b) =>
     a.rank - b.rank ||
+    candidateFilePriority(a.rel, testGlobs) - candidateFilePriority(b.rel, testGlobs) ||
     a.sym.qualname.length - b.sym.qualname.length ||
     a.rel.localeCompare(b.rel) ||
     a.sym.line - b.sym.line
   );
-  return { scoped: false, label: item, matches };
+  return { scoped: false, label: item, matches, prefilterSkipped: Math.max(0, candidates.length - toParse.length) };
 }
 
-function cmdFindBody(root, cfg, targets, { session = 'default' } = {}) {
+// ---------------------------------------------------------------------------
+// find body
+// ---------------------------------------------------------------------------
+
+async function cmdFindBody(root, cfg, targets, { session = 'default' } = {}) {
   const refused = consumeStep(root, 'body', targets, session);
   if (refused) die(refused);
 
-  let symIndex = null;
-  const ensureIndex = () => {
-    if (!symIndex) symIndex = loadSymbolIndex(root, collectFiles(root, cfg));
-    return symIndex;
+  let allFiles = null;
+  const ensureFiles = () => {
+    if (!allFiles) allFiles = collectFiles(root, cfg);
+    return allFiles;
   };
-
+  const cache = new LazyAstCache(root);
   let remainingBudget = OUTPUT_MAX_CHARS;
 
   for (let ti = 0; ti < targets.length; ti++) {
@@ -701,7 +891,7 @@ function cmdFindBody(root, cfg, targets, { session = 'default' } = {}) {
     const targetBudget = Math.max(400, Math.floor(remainingBudget / targetsLeft));
     const outLines = [];
 
-    // 1) Markdown section: file#Heading
+    // 1) Markdown section: file#Heading (0 WASM)
     const hashIdx = item.indexOf('#');
     if (hashIdx > 0) {
       const rel = item.slice(0, hashIdx).replace(/\\/g, '/').replace(/^\.\//, '');
@@ -725,7 +915,7 @@ function cmdFindBody(root, cfg, targets, { session = 'default' } = {}) {
       continue;
     }
 
-    // 2) Line span: file:start-end
+    // 2) Line span: file:start-end (0 WASM)
     const spanM = item.match(/^(.+):(\d+)-(\d+)$/);
     if (spanM) {
       const rel = spanM[1].replace(/\\/g, '/').replace(/^\.\//, '');
@@ -744,8 +934,8 @@ function cmdFindBody(root, cfg, targets, { session = 'default' } = {}) {
       continue;
     }
 
-    // 3) File-qualified or repo-wide symbol
-    const { label, matches } = resolveSymbolTargets(root, item, ensureIndex());
+    // 3) File-qualified or repo-wide symbol (targeted AST)
+    const { label, matches } = await resolveSymbolTargets(root, cfg, item, ensureFiles(), cache);
     if (!matches.length) {
       outLines.push(`\n## ${label}\n  (저장소에서 심볼을 찾지 못했습니다. \`refs\`로 어휘 확인을 권장합니다)`);
     } else {
@@ -769,6 +959,7 @@ function cmdFindBody(root, cfg, targets, { session = 'default' } = {}) {
     console.log(block);
     remainingBudget = Math.max(0, remainingBudget - block.length - 1);
   }
+  cache.flush();
 }
 
 function cmdFindLimits(root, cfg, { session = 'default' } = {}) {
@@ -784,36 +975,73 @@ function cmdFindLimits(root, cfg, { session = 'default' } = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// 1-shot `peek`: Body + 1-hop Callees + Deduplicated 1-hop Callers + 1-line Uncertainty
+// 1-shot `peek`: Body + AST 1-hop Callees + AST Imports + Targeted AST Callers + Uncertainty
 // ---------------------------------------------------------------------------
 
-function extractCallees(relPath, bodyLines, ownName, symIndex, maxCallees) {
-  const callRe = /\b([A-Za-z_]\w*)\s*\(/g;
+async function resolveAstCallees(root, cfg, defRel, sym, fileAnalysis, allFiles, cache, maxCallees) {
+  const rawCalls = (fileAnalysis.calls || []).filter(c => c.line >= sym.line && c.line <= sym.end_line);
+  const uniqueNames = [];
   const seen = new Set();
+  for (const c of rawCalls) {
+    if (!c.name || c.name === sym.name || c.name.length < 3 || CALL_IGNORE.has(c.name) || seen.has(c.name)) continue;
+    seen.add(c.name);
+    uniqueNames.push(c.name);
+  }
+  if (!uniqueNames.length) {
+    return { shown: [], hidden: 0, exactCount: 0, ambigCount: 0 };
+  }
+
+  // Stage 1: resolve against same file + cached files first, then targeted single-batch lexical prefilter
+  const byName = new Map();
+  const addSyms = (rel, syms) => {
+    for (const s of syms) {
+      if (!seen.has(s.name)) continue;
+      if (!byName.has(s.name)) byName.set(s.name, []);
+      const arr = byName.get(s.name);
+      if (!arr.some(x => x.rel === rel && x.sym.line === s.line && x.sym.qualname === s.qualname)) {
+        arr.push({ rel, sym: s });
+      }
+    }
+  };
+
+  addSyms(defRel, fileAnalysis.symbols);
+  for (const [rel, entry] of Object.entries(cache.disk.files)) {
+    if (rel === defRel || !Array.isArray(entry.symbols)) continue;
+    addSyms(rel, entry.symbols);
+  }
+
+  // Targeted prefilter for callee names not yet resolved in disk cache (capped to keep latency low)
+  const unresolved = uniqueNames.filter(n => !byName.has(n)).slice(0, 14);
+  if (unresolved.length) {
+    const codeFiles = allFiles.filter(isCodeFile);
+    const hitFiles = prefilterFiles(root, codeFiles, unresolved, { wordBoundary: true, ignoreCase: false, andMode: false });
+    const testGlobs = cfg.classify.test;
+    hitFiles.sort((a, b) => candidateFilePriority(a, testGlobs) - candidateFilePriority(b, testGlobs) || a.localeCompare(b));
+    const parseCap = Math.min(hitFiles.length, 35);
+    for (let i = 0; i < parseCap; i++) {
+      const rel = hitFiles[i];
+      const info = await cache.get(rel);
+      addSyms(rel, info.symbols);
+    }
+  }
+
   const resolved = [];
   let exactCount = 0;
   let ambigCount = 0;
-
-  const cleanedLines = stripCodeLines(relPath, bodyLines);
-  for (const stripped of cleanedLines) {
-    let m;
-    while ((m = callRe.exec(stripped)) !== null) {
-      const name = m[1];
-      if (name === ownName || name.length < 3 || CALL_IGNORE.has(name) || seen.has(name)) continue;
-      const defs = symIndex.byName.get(name);
-      if (!defs || !defs.length) continue;
-      seen.add(name);
-      if (defs.length === 1) {
-        exactCount++;
-        resolved.push({ exact: true, line: `  ${defs[0].sym.qualname}  (${defs[0].rel}:${defs[0].sym.line})` });
-      } else {
-        ambigCount++;
-        const preview = defs.slice(0, 2).map(d => `${d.rel}:${d.sym.line}`).join(', ');
-        const more = defs.length > 2 ? ` 외 ${defs.length - 2}` : '';
-        resolved.push({ exact: false, line: `  ${name}  (모호 ${defs.length}곳: ${preview}${more})` });
-      }
+  for (const name of uniqueNames) {
+    const defs = byName.get(name);
+    if (!defs || !defs.length) continue;
+    if (defs.length === 1) {
+      exactCount++;
+      resolved.push({ exact: true, line: `  ${defs[0].sym.qualname}  (${defs[0].rel}:${defs[0].sym.line})` });
+    } else {
+      ambigCount++;
+      const preview = defs.slice(0, 2).map(d => `${d.rel}:${d.sym.line}`).join(', ');
+      const more = defs.length > 2 ? ` 외 ${defs.length - 2}` : '';
+      resolved.push({ exact: false, line: `  ${name}  (모호 ${defs.length}곳: ${preview}${more})` });
     }
   }
+
   resolved.sort((a, b) => Number(b.exact) - Number(a.exact) || a.line.localeCompare(b.line));
   return {
     shown: resolved.slice(0, maxCallees).map(r => r.line),
@@ -856,46 +1084,79 @@ function balanceByBucket(items, limit) {
   return out;
 }
 
-function collectDedupCallers(root, files, symIndex, defFile, sym, maxCallers, testGlobs = DEFAULT_TEST_GLOBS) {
+async function collectTargetedAstCallers(root, allFiles, cache, defFile, sym, maxCallers, testGlobs = DEFAULT_TEST_GLOBS) {
   const esc = escapeRegExp(sym.name);
   const wordRe = new RegExp(`\\b${esc}\\b`);
-  // Short generic method names (<=3 chars like `to`, `run`, `get`, `set`, `add`) require attr/call syntax in code
   const codeRe = sym.kind === 'method' && sym.name.length <= 3
     ? new RegExp(`(?:\\.|->|::)\\s*${esc}\\b|\\b${esc}\\s*\\(`)
     : wordRe;
+
+  // Stage 1: fast lexical prefilter across repo (only files mentioning `sym.name`)
+  const matchedFiles = prefilterFiles(root, allFiles, [sym.name], { wordBoundary: true, ignoreCase: false });
+
+  // Bucket files by priority: product -> test -> docs, and balance product files across directories
+  const prodFiles = [];
+  const testFiles = [];
+  const docFiles = [];
+  for (const rel of matchedFiles) {
+    if (!isCodeFile(rel)) docFiles.push({ bucket: dirBucket(rel), rel });
+    else if (matchGlobs(rel, testGlobs)) testFiles.push({ bucket: dirBucket(rel), rel });
+    else prodFiles.push({ bucket: dirBucket(rel), rel });
+  }
+
+  // Round-robin order product files so even if we cap AST parses at MAX_CALLER_AST_FILES, all modules are represented!
+  const balancedProdRels = balanceByBucket(prodFiles, prodFiles.length).map(x => x.rel);
+  const balancedTestRels = balanceByBucket(testFiles, testFiles.length).map(x => x.rel);
+  const orderedRels = [...balancedProdRels, ...balancedTestRels, ...docFiles.map(x => x.rel)];
+
   const productCallers = [];
   const testCallers = [];
   const docCallers = [];
   const bucketCounts = new Map();
   const seen = new Set();
   let totalHits = 0;
+  let astParsedFiles = 0;
 
-  for (const rel of files) {
+  const astFileCap = Math.min(MAX_CALLER_AST_FILES, Math.max(12, maxCallers * 2 + 8));
+
+  for (const rel of orderedRels) {
     const text = readText(root, rel);
-    if (text === null || !text.includes(sym.name)) continue;
+    if (text === null) continue;
     const isCode = isCodeFile(rel);
+    const isTest = isCode && matchGlobs(rel, testGlobs);
     const lines = text.split(/\r?\n/);
-    const cleanedLines = isCode ? stripCodeLines(rel, lines) : null;
-    const hitLines = [];
+
+    // Fast raw-line hit check first
+    const rawHits = [];
     for (let i = 0; i < lines.length; i++) {
       const lnNo = i + 1;
       if (rel === defFile && lnNo >= sym.line && lnNo <= sym.end_line) continue;
-      if (isCode) {
-        const cleaned = cleanedLines[i];
-        if (cleaned && codeRe.test(cleaned)) hitLines.push([lnNo, lines[i]]);
-      } else if (wordRe.test(lines[i])) {
-        hitLines.push([lnNo, lines[i]]);
+      if (isCode ? codeRe.test(lines[i]) : wordRe.test(lines[i])) rawHits.push([lnNo, lines[i]]);
+    }
+    if (!rawHits.length) continue;
+
+    const bKey = dirBucket(rel);
+    let hitLines = rawHits;
+    let fileSyms = null;
+
+    // Stage 2: AST-verify comments/strings & enclosingSymbol for top balanced candidate files
+    if (isCode && astParsedFiles < astFileCap) {
+      astParsedFiles++;
+      const info = await cache.get(rel, { includeCodeLines: true });
+      fileSyms = info.symbols;
+      if (info.codeLines) {
+        hitLines = rawHits.filter(([lnNo]) => {
+          const cleaned = info.codeLines[lnNo - 1];
+          return cleaned && codeRe.test(cleaned);
+        });
       }
     }
     if (!hitLines.length) continue;
 
-    const isTest = isCode && matchGlobs(rel, testGlobs);
     const bucketArr = !isCode ? docCallers : isTest ? testCallers : productCallers;
-    const fileSyms = symIndex.files[rel]?.syms || extractSymbols(rel, text);
-    const bKey = dirBucket(rel);
     for (const [lnNo, lnText] of hitLines) {
       totalHits++;
-      const owner = enclosingSymbol(fileSyms, lnNo) || '(top-level)';
+      const owner = fileSyms ? (enclosingSymbol(fileSyms, lnNo) || '(top-level)') : '(lexical)';
       const key = `${rel}::${owner}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -909,7 +1170,6 @@ function collectDedupCallers(root, files, symIndex, defFile, sym, maxCallers, te
     }
   }
 
-  // Balance product callers across module/dir buckets so large repos do not starve later modules alphabetically
   const pickedProd = balanceByBucket(productCallers, maxCallers);
   const remAfterProd = Math.max(0, maxCallers - pickedProd.length);
   const pickedTest = balanceByBucket(testCallers, remAfterProd);
@@ -933,22 +1193,7 @@ function collectDedupCallers(root, files, symIndex, defFile, sym, maxCallers, te
   };
 }
 
-function formatBodyLines(firstLine, lines, rel, maxLines = BODY_LINES) {
-  const cap = Math.max(1, maxLines);
-  const out = [];
-  const shown = lines.slice(0, cap);
-  for (let i = 0; i < shown.length; i++) {
-    out.push(`${String(firstLine + i).padStart(5)}  ${shown[i]}`);
-  }
-  if (lines.length > cap) {
-    const nextStart = firstLine + cap;
-    const nextEnd = firstLine + lines.length - 1;
-    out.push(`  … ${lines.length - cap}줄 더 있음. 이어서 보려면: body ${rel}:${nextStart}-${nextEnd}`);
-  }
-  return out;
-}
-
-function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bodyLines = null } = {}) {
+async function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bodyLines = null } = {}) {
   if (!targets.length) die('peek에 조회할 심볼을 넘겨주세요 (`심볼` 또는 `파일::심볼`).');
   if (targets.length > MAX_PEEK_TARGETS) {
     die(`peek는 한 번에 ${MAX_PEEK_TARGETS}개까지입니다. 받은 것은 ${targets.length}개입니다. 후보를 좁혀 호출하세요.`);
@@ -968,23 +1213,27 @@ function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bod
   }
 
   const every = collectFiles(root, cfg);
-  const symIndex = loadSymbolIndex(root, every);
+  const cache = new LazyAstCache(root);
 
   for (let ti = 0; ti < targets.length; ti++) {
     const item = targets[ti];
     const targetsLeft = targets.length - ti;
-    // Fair share of remaining stdout budget; unused chars from smaller targets roll forward
     const targetBudget = Math.max(900, Math.floor(remainingBudget / targetsLeft));
 
-    const { label, matches } = resolveSymbolTargets(root, item, symIndex);
+    const { scoped, scopedFile, label, matches } = await resolveSymbolTargets(root, cfg, item, every, cache);
     if (!matches.length) {
-      const msg = `\n## peek ${label}\n  (심볼을 찾지 못했습니다. \`mousepeek refs ${label}\`로 어휘 확인을 권장합니다)`;
+      let extraUnc = '';
+      if (scoped && scopedFile) {
+        const fi = await cache.get(scopedFile);
+        const u = formatUncertaintyLine(fi.uncertainty, `--path ${scopedFile} ${label.split('::').pop()}`);
+        if (u) extraUnc = `\n  ${u}`;
+      }
+      const msg = `\n## peek ${label}\n  (심볼을 찾지 못했습니다. \`mousepeek refs ${label}\`로 어휘 확인을 권장합니다)${extraUnc}`;
       console.log(msg);
       remainingBudget = Math.max(0, remainingBudget - msg.length - 1);
       continue;
     }
 
-    // Prefer real definitions (multi-line or `{` body) over 1-line header prototypes
     const rankedMatches = matches.map(m => {
       const txt = readText(root, m.rel);
       const ln = txt ? (txt.split(/\r?\n/)[m.sym.line - 1] || '') : '';
@@ -1024,13 +1273,14 @@ function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bod
 
       pushLine(`\n## ${sym.qualname}  ${rel}:${sym.line}-${sym.end_line}  [${sym.kind}]${declNote}`);
 
-      // Large class bodies (>60L) default to compact head + member outline to avoid stdout truncation
-      const fileSyms = symIndex.files[rel]?.syms || [];
-      const childMembers = sym.kind === 'class'
+      const fileInfo = await cache.get(rel);
+      const fileSyms = fileInfo.symbols || [];
+      const childMembers = (sym.kind === 'class' || sym.kind === 'struct')
         ? fileSyms.filter(s => s.qualname.startsWith(`${sym.qualname}::`) && s.line > sym.line && s.end_line <= sym.end_line)
         : [];
+
       let rawBodyOut;
-      if (sym.kind === 'class' && bodyLines === null && bodySlice.length > CLASS_OUTLINE_THRESHOLD && childMembers.length > 0) {
+      if ((sym.kind === 'class' || sym.kind === 'struct') && bodyLines === null && bodySlice.length > CLASS_OUTLINE_THRESHOLD && childMembers.length > 0) {
         rawBodyOut = [];
         const headCount = Math.min(CLASS_OUTLINE_HEAD_LINES, effBodyLines, bodySlice.length);
         for (let i = 0; i < headCount; i++) {
@@ -1050,8 +1300,7 @@ function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bod
         rawBodyOut = formatBodyLines(sym.line, bodySlice, rel, effBodyLines);
       }
 
-      // Reserve room for summary/callees/callers so body alone cannot blow targetBudget
-      const bodyCharCap = Math.max(600, Math.floor(targetBudget * (effCallers > 0 ? 0.6 : 0.8)));
+      const bodyCharCap = Math.max(600, Math.floor(targetBudget * (effCallers > 0 ? 0.58 : 0.8)));
       let bodyChars = 0;
       let bodyTrimmedAt = -1;
       for (let i = 0; i < rawBodyOut.length; i++) {
@@ -1068,12 +1317,12 @@ function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bod
       }
 
       const callees = effCallees > 0
-        ? extractCallees(rel, bodySlice, sym.name, symIndex, effCallees)
+        ? await resolveAstCallees(root, cfg, rel, sym, fileInfo, every, cache, effCallees)
         : { shown: [], hidden: 0, exactCount: 0, ambigCount: 0 };
       let calleesExtraHidden = 0;
       if (callees.shown.length) {
-        const calleeHeader = '\n### 1-hop callees (프로젝트 내부 호출)';
-        const calleeCap = Math.max(250, Math.floor((targetBudget - usedChars) * (effCallers > 0 ? 0.4 : 0.85)));
+        const calleeHeader = '\n### 1-hop callees (AST 프로젝트 내부 호출)';
+        const calleeCap = Math.max(250, Math.floor((targetBudget - usedChars) * (effCallers > 0 ? 0.38 : 0.85)));
         let cChars = calleeHeader.length + 1;
         const keptCallees = [];
         for (const ln of callees.shown) {
@@ -1090,6 +1339,14 @@ function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bod
         }
       }
 
+      // Compact AST import graph preview when single/small batch and budget permits
+      const imports = fileInfo.imports || [];
+      if (imports.length && n <= 2 && targetBudget - usedChars > 350) {
+        const impPreview = imports.slice(0, 6).map(x => x.text).join(', ');
+        const impMore = imports.length > 6 ? ` 외 ${imports.length - 6}` : '';
+        pushLine(`\n# imports (${imports.length}): ${impPreview}${impMore}`);
+      }
+
       if (!printedCallersFor.has(sym.name)) {
         printedCallersFor.add(sym.name);
         const totalHiddenCallees = callees.hidden + calleesExtraHidden;
@@ -1100,8 +1357,8 @@ function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bod
         if (effCallers === 0) {
           pushLine(`\n# summary: callers 생략 (--callers 0) | ${calleesSummary} | 전체 어휘 확인: refs ${sym.name}`);
         } else {
-          const callers = collectDedupCallers(root, every, symIndex, rel, sym, effCallers, cfg.classify.test);
-          const callersBudget = Math.max(0, targetBudget - usedChars - 180);
+          const callers = await collectTargetedAstCallers(root, every, cache, rel, sym, effCallers, cfg.classify.test);
+          const callersBudget = Math.max(0, targetBudget - usedChars - 220);
           const callerHeader = '\n### 1-hop callers (제품 코드 우선 | 중복 제거 참조)';
           let callersUsed = callerHeader.length + 1;
           const keptCallers = [];
@@ -1128,6 +1385,9 @@ function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bod
           }
         }
       }
+
+      const uncLine = formatUncertaintyLine(fileInfo.uncertainty, sym.name);
+      if (uncLine) pushLine(uncLine);
     }
 
     const shownCount = picked.length + (declPeer ? 1 : 0);
@@ -1142,10 +1402,11 @@ function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bod
     console.log(block);
     remainingBudget = Math.max(0, remainingBudget - block.length - 1);
   }
+  cache.flush();
 }
 
 // ---------------------------------------------------------------------------
-// refs (symbol-aware lexical/regex search, live-read, path-scoped, OR/AND, budgeted)
+// refs (2-stage lexical/regex filter + AST --code-only & enclosingSymbol on hits)
 // ---------------------------------------------------------------------------
 
 function normalizePathFilter(raw) {
@@ -1184,7 +1445,7 @@ function buildRefsMatcher(words, { substring, ignoreCase, regex, andMode }) {
   return line => patterns.some(re => re.test(line));
 }
 
-function cmdRefs(root, cfg, rawArgs, {
+async function cmdRefs(root, cfg, rawArgs, {
   limit, substring, ignoreCase, paths = [], excludes = [], codeOnly = false, noTests = false, andMode = false, regex = false
 }) {
   const effectivePaths = [];
@@ -1202,7 +1463,6 @@ function cmdRefs(root, cfg, rawArgs, {
     }
   }
 
-  // Separate trailing/explicit path args when caller passes a path positionally alongside literal query words
   const words = [];
   for (let i = 0; i < rawArgs.length; i++) {
     const arg = rawArgs[i];
@@ -1254,8 +1514,30 @@ function cmdRefs(root, cfg, rawArgs, {
       prodFiles.push(rel);
     }
   }
-  const ordered = [...prodFiles, ...testFiles, ...genFiles, ...docFiles];
+  let ordered = [...prodFiles, ...testFiles, ...genFiles, ...docFiles];
 
+  // Stage-1 fast prefilter via `git grep -l` for non-regex queries (saves reading non-matching files)
+  let prefilteredByGit = false;
+  if (!regex && ordered.length > 40) {
+    const gitHits = gitGrepMatchingFiles(root, uniqueWords, {
+      wordBoundary: !substring,
+      ignoreCase,
+      andMode,
+      paths: effectivePaths
+    });
+    if (gitHits !== null) {
+      if (gitHits.size > 0) {
+        ordered = ordered.filter(rel => gitHits.has(rel));
+        prefilteredByGit = true;
+      } else if (substring || andMode) {
+        ordered = [];
+        prefilteredByGit = true;
+      }
+      // If 0 exact hits and not substring/andMode, keep ordered so substring hint still computes accurately
+    }
+  }
+
+  const cache = new LazyAstCache(root);
   let totalHits = 0;
   let matchedFiles = 0;
   let printed = 0;
@@ -1275,14 +1557,15 @@ function cmdRefs(root, cfg, rawArgs, {
     if (text === null) continue;
     const isCode = isCodeFile(rel);
     const lines = text.split(/\r?\n/);
-    const cleanedLines = codeOnly && isCode ? stripCodeLines(rel, lines) : null;
-    const hitLines = [];
+
+    // Fast raw-line hit check BEFORE invoking AST!
+    const rawHits = [];
     for (let i = 0; i < lines.length; i++) {
-      const targetLine = cleanedLines ? cleanedLines[i] : lines[i];
-      if (targetLine && matchLine(targetLine)) hitLines.push([i + 1, lines[i]]);
+      if (matchLine(lines[i])) rawHits.push([i + 1, lines[i]]);
     }
-    if (!hitLines.length) {
-      if (totalHits === 0 && !substring && !regex && !andMode && wordsLower.length) {
+
+    if (!rawHits.length) {
+      if (!prefilteredByGit && totalHits === 0 && !substring && !regex && !andMode && wordsLower.length) {
         const lowerText = text.toLowerCase();
         if (wordsLower.some(w => lowerText.includes(w))) {
           let count = 0;
@@ -1298,6 +1581,29 @@ function cmdRefs(root, cfg, rawArgs, {
       }
       continue;
     }
+
+    // Stage-2: Targeted AST on files with raw hits (only parse AST while still printing OR when codeOnly needs exact comment stripping)
+    let hitLines = rawHits;
+    let symbols = null;
+    if (!truncatedByLimit && !truncatedByBudget) {
+      const info = await cache.get(rel, { includeCodeLines: codeOnly && isCode });
+      symbols = info.symbols;
+      if (codeOnly && isCode && info.codeLines) {
+        hitLines = rawHits.filter(([lnNo]) => {
+          const cleaned = info.codeLines[lnNo - 1];
+          return cleaned && matchLine(cleaned);
+        });
+      }
+    } else if (codeOnly && isCode) {
+      // After print budget is exhausted, use fast single-line comment filter for footer counts so we don't waste WASM parses
+      hitLines = rawHits.filter(([, ln]) => {
+        const t = ln.trimStart();
+        return !(t.startsWith('//') || t.startsWith('/*') || t.startsWith('*') || t.startsWith('#'));
+      });
+    }
+
+    if (!hitLines.length) continue;
+
     matchedFiles++;
     totalHits += hitLines.length;
     const dir = path.posix.dirname(rel);
@@ -1305,13 +1611,12 @@ function cmdRefs(root, cfg, rawArgs, {
     fileCounts.set(rel, hitLines.length);
     if (truncatedByLimit || truncatedByBudget) continue;
 
-    const symbols = extractSymbols(rel, text);
     for (const [lineNo, ln] of hitLines) {
       if (printed >= limit) {
         truncatedByLimit = true;
         break;
       }
-      const owner = enclosingSymbol(symbols, lineNo) || '(top-level)';
+      const owner = enclosingSymbol(symbols || [], lineNo) || '(top-level)';
       let snippet = ln.trim();
       if (snippet.length > 120) snippet = `${snippet.slice(0, 119)}…`;
       const row = `${rel}:${lineNo}  [${owner}]  ${snippet}`;
@@ -1324,6 +1629,7 @@ function cmdRefs(root, cfg, rawArgs, {
       printed++;
     }
   }
+  cache.flush();
 
   const label = uniqueWords.join(andMode ? ' & ' : ' | ');
   const meta = [];
@@ -1360,7 +1666,7 @@ function cmdRefs(root, cfg, rawArgs, {
 }
 
 // ---------------------------------------------------------------------------
-// changed (symbol-level semantic diff vs git base ref)
+// changed (symbol-level semantic diff vs git base ref — AST ONLY on changed files)
 // ---------------------------------------------------------------------------
 
 function gitChangedFiles(root, cfg, baseRef) {
@@ -1389,11 +1695,12 @@ function gitChangedFiles(root, cfg, baseRef) {
   return out;
 }
 
-function symbolBodies(rel, text) {
+async function symbolBodies(rel, text) {
   const map = new Map();
   if (!text) return map;
   const lines = text.split(/\r?\n/);
-  for (const sym of extractSymbols(rel, text)) {
+  const { symbols } = await analyzeFile(rel, text);
+  for (const sym of symbols) {
     const key = `${sym.kind}\0${sym.qualname}`;
     const snippet = lines.slice(sym.line - 1, sym.end_line).join('\n');
     map.set(key, map.has(key) ? `${map.get(key)}\n${snippet}` : snippet);
@@ -1401,7 +1708,7 @@ function symbolBodies(rel, text) {
   return map;
 }
 
-function cmdChanged(root, cfg, baseRef) {
+async function cmdChanged(root, cfg, baseRef) {
   const files = gitChangedFiles(root, cfg, baseRef);
   if (!files.length) {
     console.log(`${baseRef} 이후 변경된 코드 파일이 없습니다.`);
@@ -1419,8 +1726,8 @@ function cmdChanged(root, cfg, baseRef) {
       if (!res.error && res.status === 0) beforeText = res.stdout;
     }
     const afterText = status === 'D' ? null : readText(root, rel);
-    const oldMap = symbolBodies(rel, beforeText);
-    const newMap = symbolBodies(rel, afterText);
+    const oldMap = await symbolBodies(rel, beforeText);
+    const newMap = await symbolBodies(rel, afterText);
 
     for (const [k, body] of newMap.entries()) {
       const [kind, qual] = k.split('\0');
@@ -1435,7 +1742,7 @@ function cmdChanged(root, cfg, baseRef) {
     }
   }
 
-  console.log(`# changed (vs ${baseRef}): 파일 ${files.length} · 추가 ${added.length} · 수정 ${edited.length} · 삭제 ${removed.length}`);
+  console.log(`# changed (vs ${baseRef}): 파일 ${files.length}, 추가 ${added.length}, 수정 ${edited.length}, 삭제 ${removed.length}`);
   const sections = [
     ['추가된 심볼', added],
     ['수정된 심볼 (호출자 확인: mousepeek refs <이름>)', edited],
@@ -1456,7 +1763,7 @@ function cmdChanged(root, cfg, baseRef) {
 
 function usage() {
   console.log([
-    'mousepeek — Peek the skeleton first (bounded code navigation & 1-shot context CLI)',
+    'mousepeek — Peek the skeleton first (bounded Tree-sitter AST code navigation & 1-shot context CLI)',
     '',
     'Usage:',
     '  mousepeek find start [--root DIR] [--base|--wide] [--session ID] [WORD...]',
@@ -1525,7 +1832,7 @@ function parseCli(argv) {
   return { opts, pos };
 }
 
-function main() {
+async function main() {
   const { opts, pos } = parseCli(process.argv.slice(2));
   if (opts.help || !pos.length) {
     usage();
@@ -1539,26 +1846,30 @@ function main() {
   const cfg = loadConfig(root);
   const [cmd, ...rest] = pos;
 
-  if (cmd === 'find') {
-    const [sub, ...args] = rest;
-    if (sub === 'start') cmdFindStart(root, cfg, args, opts.mode, opts.session);
-    else if (sub === 'skeleton') cmdFindSkeleton(root, args, opts);
-    else if (sub === 'body') cmdFindBody(root, cfg, args, opts);
-    else if (sub === 'limits') cmdFindLimits(root, cfg, opts);
-    else {
+  try {
+    if (cmd === 'find') {
+      const [sub, ...args] = rest;
+      if (sub === 'start') cmdFindStart(root, cfg, args, opts.mode, opts.session);
+      else if (sub === 'skeleton') await cmdFindSkeleton(root, args, opts);
+      else if (sub === 'body') await cmdFindBody(root, cfg, args, opts);
+      else if (sub === 'limits') cmdFindLimits(root, cfg, opts);
+      else {
+        usage();
+        process.exit(2);
+      }
+    } else if (cmd === 'peek') {
+      await cmdPeek(root, cfg, rest, opts);
+    } else if (cmd === 'refs') {
+      if (!rest.length) die('refs에 찾을 낱말을 넘겨주세요.');
+      await cmdRefs(root, cfg, rest, opts);
+    } else if (cmd === 'changed') {
+      await cmdChanged(root, cfg, opts.baseRef);
+    } else {
       usage();
       process.exit(2);
     }
-  } else if (cmd === 'peek') {
-    cmdPeek(root, cfg, rest, opts);
-  } else if (cmd === 'refs') {
-    if (!rest.length) die('refs에 찾을 낱말을 넘겨주세요.');
-    cmdRefs(root, cfg, rest, opts);
-  } else if (cmd === 'changed') {
-    cmdChanged(root, cfg, opts.baseRef);
-  } else {
-    usage();
-    process.exit(2);
+  } finally {
+    disposeAst();
   }
 }
 
@@ -1567,4 +1878,6 @@ process.stdout.on('error', err => {
   throw err;
 });
 
-main();
+main().catch(err => {
+  die(err?.message || String(err), 1);
+});

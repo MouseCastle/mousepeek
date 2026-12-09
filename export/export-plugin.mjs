@@ -3,7 +3,7 @@
  * Export `mousepeek` as a Plugin bundle for Antigravity or Claude Code.
  *
  * Usage:
- *   node export/export-plugin.mjs [--target antigravity|claude] [--with-rule] [--out <dir>]
+ *   node export/export-plugin.mjs [--target antigravity|claude] [--with-rule] [--self-contained] [--out <dir>]
  *
  * Defaults:
  *   --target antigravity
@@ -24,6 +24,7 @@ import {
 const args = parseArgs(process.argv.slice(2));
 const target = String(args.target || 'antigravity').toLowerCase();
 const withRule = Boolean(args['with-rule']);
+const selfContained = Boolean(args['self-contained']);
 
 if (target !== 'antigravity' && target !== 'claude') {
   console.error(`Unsupported --target "${target}". Use "antigravity" or "claude".`);
@@ -64,7 +65,7 @@ if (target === 'antigravity') {
 
 // 2. Embed the self-contained skill under skills/mousepeek/
 const embeddedSkillDir = path.join(pluginDir, 'skills', SKILL_META.name);
-const { fileCount } = buildSkillBundle(embeddedSkillDir, REPO_ROOT);
+const { fileCount } = buildSkillBundle(embeddedSkillDir, REPO_ROOT, { selfContained });
 
 // 3. Optional always-on router rule (Antigravity plain markdown, no frontmatter)
 if (withRule) {
@@ -101,9 +102,9 @@ fs.writeFileSync(path.join(pluginDir, 'README.md'), pluginReadme, 'utf8');
 // 5. Verify exported plugin integrity
 const result = verifyPluginBundle(pluginDir, target, { withRule }, REPO_ROOT);
 
-console.log(`Exported ${target} plugin -> ${pluginDir} (${fileCount} skill files, withRule=${withRule})`);
+console.log(`Exported ${target} plugin -> ${pluginDir} (${fileCount} skill files, withRule=${withRule}, selfContained=${selfContained})`);
 console.log(
-  `Verified: ${result.stats.mdFiles} markdown files, ${result.stats.links} internal links, ${result.stats.scripts} script modules`
+  `Verified: ${result.stats.mdFiles} markdown files, ${result.stats.links} internal links, ${result.stats.scripts} script modules, ${result.stats.queries} .scm queries`
 );
 
 if (!result.ok) {

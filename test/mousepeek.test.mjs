@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { after, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { analyzeFile, disposeAst, ensureLanguage, enclosingSymbol } from '../tools/_ast.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..');
+const FIX_DIR = path.join(__dirname, 'fixtures', 'edge-cases');
+const CLI_PATH = path.join(REPO_ROOT, 'tools', 'mousepeek.mjs');
+
+function readFix(name) {
+  return fs.readFileSync(path.join(FIX_DIR, name), 'utf8');
+}
+
+function runCli(args, env = {}) {
+  return execFileSync(process.execPath, [CLI_PATH, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, ...env }
+  });
+}
+
+after(() => {
+  disposeAst();
+});
+
+describe('Tree-sitter declarative .scm queries', () => {
+  it('compiles all 11 supported language queries without errors', async () => {
+    const langs = ['c', 'cpp', 'python', 'javascript', 'typescript', 'tsx', 'go', 'rust', 'java', 'c_sharp', 'kotlin'];
+    for (const lang of langs) {
+      const entry = await ensureLanguage(lang);
+      assert.ok(entry.lang && entry.query, `failed to load ${lang}`);
+    }
+  });
+});
+
+describe('Edge-case regression fixtures (AST + .scm + macro masker)', () => {
+  it('C++: extracts single-line template static method, macro-exported final class, and blocks Doxygen phantom methods', async () => {
+    const res = await analyzeFile('cpp_template_and_macros.hpp', readFix('cpp_template_and_macros.hpp'));
+    assert.ok(res.symbols.some(s => s.qualname === 'demo::BaseAlgo::load'), 'missing demo::BaseAlgo::load');
+    assert.ok(res.symbols.some(s => s.qualname === 'demo::FastDetector'), 'missing demo::FastDetector');
+    assert.ok(res.symbols.some(s => s.qualname === 'demo::FastDetector::read'), 'missing demo::FastDetector::read');
+    assert.ok(res.symbols.some(s => s.qualname === 'demo::ImplDetector'), 'missing demo::ImplDetector (trailing FINAL macro)');
+    assert.ok(res.symbols.some(s => s.qualname === 'demo::ImplDetector::write'), 'missing demo::ImplDetector::write');
+    assert.ok(!res.symbols.some(s => s.name === 'fsRead'), 'Doxygen @code leaked phantom fsRead');
+    assert.equal(res.uncertainty.errors, 0, 'macro-masked header should parse with 0 ERROR nodes');
+  });
+
+  it('C++: resolves macro-prefixed free function declarations inside namespace (not top-level)', async () => {
+    const res = await analyzeFile('cpp_macro_free_funcs.hpp', readFix('cpp_macro_free_funcs.hpp'));
+    assert.equal(enclosingSymbol(res.symbols, 3), 'demo::write');
+    assert.equal(enclosingSymbol(res.symbols, 4), 'demo::getConfigParam');
+    assert.equal(enclosingSymbol(res.symbols, 7), 'demo::read');
+  });
+
+  it('C++: extracts out-of-line template method and flags unknown statement macro as uncertainty', async () => {
+    const res = await analyzeFile('cpp_template_out_of_line.cpp', readFix('cpp_template_out_of_line.cpp'));
+    assert.ok(res.symbols.some(s => s.qualname.includes('Cache') && s.name === 'evict'));
+    assert.ok(res.imports.some(i => i.text === 'cpp_template_and_macros.hpp'));
+    assert.ok(res.uncertainty.hasError || res.uncertainty.errors > 0, 'expected honest uncertainty on MY_DECLARE_PLUGIN');
+  });
+
+  it('Python: 1-line def closes on its own line, docstring/comment stripped accurately, class span exact', async () => {
+    const res = await analyzeFile('py_oneline_span.py', readFix('py_oneline_span.py'), { includeCodeLines: true });
+    const h = res.symbols.find(s => s.name === 'helper_one');
+    const m = res.symbols.find(s => s.name === 'main_runner');
+    const c = res.symbols.find(s => s.name === 'SmallCtx');
+    const a = res.symbols.find(s => s.name === 'after_class');
+    assert.ok(h && m && c && a);
+    assert.equal(h.end_line, h.line, '1-line def must not swallow next function');
+    assert.ok(c.end_line < a.line, 'attribute-only class must close before next function');
+    assert.equal(m.doc, 'Runs helper_one safely.');
+    // Docstring (line 1, 6) and comment (line 7) must not contain helper_one in codeLines, call line (8) must
+    assert.ok(!res.codeLines[0].includes('helper_one'), 'module docstring leaked');
+    assert.ok(!res.codeLines[5].includes('helper_one'), 'function docstring leaked');
+    assert.ok(!res.codeLines[6].includes('helper_one'), 'comment leaked');
+    assert.ok(res.codeLines[7].includes('helper_one'), 'actual call stripped incorrectly');
+  });
+
+  it('Python: @overload definitions have disjoint non-overlapping spans', async () => {
+    const res = await analyzeFile('py_overload_spans.py', readFix('py_overload_spans.py'));
+    const rs = res.symbols.filter(s => s.name === 'Runner').sort((a, b) => a.line - b.line);
+    assert.equal(rs.length, 3);
+    assert.ok(rs[0].end_line < rs[1].line && rs[1].end_line < rs[2].line);
+  });
+
+  it('TypeScript: extracts exported async generic arrow function, class method, calls, and imports', async () => {
+    const res = await analyzeFile('ts_arrow_generics.ts', readFix('ts_arrow_generics.ts'));
+    assert.ok(res.symbols.some(s => s.name === 'fetchRecord'));
+    assert.ok(res.symbols.some(s => s.qualname === 'AuthService::refresh'));
+    assert.ok(res.imports.some(i => i.text === './client'));
+    assert.ok(res.calls.some(c => c.name === 'fetchRecord'));
+  });
+
+  it('Rust: resolves impl<T> where method qualname and flags macro_invocation uncertainty', async () => {
+    const res = await analyzeFile('rust_impl_where_macro.rs', readFix('rust_impl_where_macro.rs'));
+    assert.ok(res.symbols.some(s => s.qualname === 'Engine::run'));
+    assert.ok(res.imports.some(i => i.text.includes('std::fmt::Debug')));
+    assert.ok(res.uncertainty.macros >= 1, 'expected macro_invocation uncertainty for println!');
+  });
+
+  it('Go: resolves receiver method qualname (Server::Handle)', async () => {
+    const res = await analyzeFile('go_receiver_method.go', readFix('go_receiver_method.go'));
+    assert.ok(res.symbols.some(s => s.qualname === 'Server::Handle'));
+    assert.ok(res.imports.some(i => i.text === 'fmt'));
+  });
+
+  it('Markdown: extracts headings without loading WASM', async () => {
+    const res = await analyzeFile('doc_sections.md', readFix('doc_sections.md'));
+    assert.equal(res.symbols.length, 3);
+    assert.equal(res.symbols[2].name, 'Storage Layer');
+  });
+});
+
+describe('CLI end-to-end smoke tests on edge-case fixtures', () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-test-'));
+
+  after(() => {
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  });
+
+  it('runs find start -> skeleton -> body, peek (with AST callees/imports/uncertainty), and refs --code-only', () => {
+    const env = { MOUSEPEEK_STATE_DIR: tmpState };
+
+    const startOut = runCli(['find', 'start', '--root', FIX_DIR, '--session', 't1', 'BaseAlgo', 'helper_one'], env);
+    assert.match(startOut, /cpp_template_and_macros\.hpp/);
+    assert.match(startOut, /py_oneline_span\.py/);
+
+    const skelOut = runCli(['find', 'skeleton', '--root', FIX_DIR, '--session', 't1', '--no-inline', 'py_oneline_span.py', 'cpp_template_out_of_line.cpp'], env);
+    assert.match(skelOut, /helper_one/);
+    assert.match(skelOut, /# uncertainty:/);
+
+    const bodyOut = runCli(['find', 'body', '--root', FIX_DIR, '--session', 't1', 'doc_sections.md#Storage Layer'], env);
+    assert.match(bodyOut, /Details about storage layout/);
+
+    const peekOut = runCli(['peek', '--root', FIX_DIR, 'AuthService::refresh'], env);
+    assert.match(peekOut, /AuthService::refresh/);
+    assert.match(peekOut, /fetchRecord/);
+    assert.match(peekOut, /# imports/);
+
+    const refsOut = runCli(['refs', '--root', FIX_DIR, '--code-only', 'helper_one'], env);
+    // Only def (line 3) and call (line 8) should match; docstring (1, 6) and comment (7) excluded by AST!
+    assert.match(refsOut, /py_oneline_span\.py:3/);
+    assert.match(refsOut, /py_oneline_span\.py:8/);
+    assert.doesNotMatch(refsOut, /py_oneline_span\.py:1\b/);
+    assert.doesNotMatch(refsOut, /py_oneline_span\.py:6\b/);
+    assert.doesNotMatch(refsOut, /py_oneline_span\.py:7\b/);
+  });
+});

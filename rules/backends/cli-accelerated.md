@@ -1,7 +1,7 @@
 # Backend: CLI 가속 (`cli-accelerated`)
 
 `tools/mousepeek.mjs` (또는 설치된 `mousepeek` / `mpeek` 명령)를 사용할 수 있을 때의 명령 매핑입니다.  
-CLI는 **외부 의존성 0개(Node.js 18+ 내장 모듈만 사용)**로 동작하며, 탐색 예산(라운드·항목 상한)을 기계적으로 강제하고 대상 저장소에 임시 파일을 남기지 않습니다.
+CLI는 **지연 로딩 Tree-sitter(WASM) AST 엔진 + 선언적 `.scm` 쿼리**로 동작하며(네이티브 빌드 불필요), 탐색 예산(라운드·항목 상한)을 기계적으로 강제하고 대상 저장소에 임시 파일을 남기지 않습니다.
 
 > 아래 예시의 `mousepeek`은 전역 설치 시 `mousepeek` 또는 `mpeek`, 저장소/스킬 내 직접 실행 시 `node <경로>/mousepeek.mjs`로 바꿔 부릅니다. 대상 저장소가 현재 작업 디렉터리가 아니면 `--root <대상 경로>`를 붙입니다.
 
@@ -25,8 +25,8 @@ mousepeek find body [--session ID] <심볼|파일::심볼|파일#절제목|파�
 mousepeek find limits [--session ID]
 ```
 
-- `peek`은 OS 임시 폴더의 `(mtime, size)` 기반 증분 심볼 캐시를 자동 사용해 대상 저장소를 오염시키지 않고 재조회 지연을 줄입니다.
-- `peek`, `refs`, `find skeleton`, `find body` 모두 전체 출력을 8.5KB 이내로 제어해 도구 출력 잘림(truncation)을 방지합니다. 불확실성 요약 줄(`# summary: ...`)과 다중 모듈 호출자 분포(`# callers 분포: ...`)를 보고 미표시 호출자나 모호 후보가 크면 필요한 모듈/심볼만 `refs`로 확장 확인합니다.
+- `peek`과 `refs`는 1단계 어휘 사전 필터(`git grep -l -I --untracked`, 비-git 폴더는 JS 폴백)로 후보 파일만 추린 뒤 2단계 타겟 AST 파싱을 수행하며, OS 임시 폴더의 `(mtime, size)` 및 `.scm` 해시 기반 증분 캐시를 자동 사용합니다.
+- `peek`, `refs`, `find skeleton`, `find body` 모두 전체 출력을 8.5KB 이내로 제어해 도구 출력 잘림(truncation)을 방지합니다. 불확실성 요약 줄(`# summary: ...`, `# uncertainty: AST ERROR/macro ...`)과 다중 모듈 호출자 분포(`# callers 분포: ...`)를 보고 미표시 호출자나 AST 오류 구간이 있으면 필요한 모듈/심볼만 `refs`로 확장 확인합니다.
 - `find body`에 15개 이상 대상을 한 번에 몰아넣으면 8.5KB 출력 예산이 과도하게 분할되어 본문이 중간 축약될 수 있으므로, 4~8개 단위로 나누어 조회합니다.
 - 한 번에 넘긴 항목 수가 모드 상한(`base`: skeleton 10/2회, body 15/3회 | `wide`: skeleton 20/4회, body 30/5회)을 넘거나 라운드 상한에 도달하면 CLI가 요청을 거절합니다. 같은 저장소에서 병렬 탐색 세션이 겹칠 때는 `--session <ID>`로 예산 상태를 분리할 수 있습니다.
 - 거절되면 우회하지 말고 후보를 압축해 다시 호출하거나, 라운드 소진 시 지금까지 읽은 내용으로 목록을 확정합니다.

@@ -1,7 +1,7 @@
 {
   "name": "mousepeek",
-  "version": "0.1.0",
-  "description": "Bounded 3-step code navigation and symbol-diff CLI for AI coding agents — zero setup, zero dependencies.",
+  "version": "0.2.0",
+  "description": "Bounded 3-step code navigation and symbol-diff CLI for AI coding agents — Tree-sitter AST + declarative .scm queries, zero native build.",
   "type": "module",
   "license": "MIT",
   "author": "MouseCastle",
@@ -12,11 +12,16 @@
   "engines": {
     "node": ">=18.0.0"
   },
+  "dependencies": {
+    "tree-sitter-wasms": "^0.1.13",
+    "web-tree-sitter": "^0.24.7"
+  },
   "bin": {
     "mousepeek": "./tools/mousepeek.mjs",
     "mpeek": "./tools/mousepeek.mjs"
   },
   "scripts": {
+    "test": "node --test test/mousepeek.test.mjs",
     "export:skill": "node export/export-skill.mjs",
     "export:antigravity": "node export/export-plugin.mjs --target antigravity",
     "export:claude": "node export/export-plugin.mjs --target claude"

@@ -1,3 +1,6 @@
+# Installed dependencies (WASM grammars live here, never committed)
+node_modules/
+
 # Exported build artifacts (generated from SSOT via export/*.mjs)
 dist/
 

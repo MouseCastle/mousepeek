@@ -26,10 +26,10 @@ export const SKILL_META = {
 export const PLUGIN_META = {
   name: 'mousepeek',
   displayName: 'mousepeek',
-  version: '0.1.0',
+  version: '0.2.0',
   description:
     'Bounded 3-step code navigation and symbol-diff toolset for AI coding agents: rules-first navigation ' +
-    'protocol plus a zero-dependency multi-language CLI (find start/skeleton/body, peek, refs, changed).',
+    'protocol plus a Tree-sitter AST + declarative .scm CLI (find start/skeleton/body, peek, refs, changed).',
   author: {
     name: 'MouseCastle',
     url: 'https://github.com/MouseCastle'
@@ -154,7 +154,7 @@ function buildSkillBodyFromAgents(repoRoot, skillMdDest, sourceToDest) {
  * Export a self-contained Agent Skill directory at `skillDir` (e.g., `<out>/mousepeek`).
  * Compatible with Antigravity, Claude Code, and Codex.
  */
-export function buildSkillBundle(skillDir, repoRoot = REPO_ROOT) {
+export function buildSkillBundle(skillDir, repoRoot = REPO_ROOT, { selfContained = false } = {}) {
   fs.rmSync(skillDir, { recursive: true, force: true });
   fs.mkdirSync(skillDir, { recursive: true });
 
@@ -162,7 +162,8 @@ export function buildSkillBundle(skillDir, repoRoot = REPO_ROOT) {
     { srcRoot: path.join(repoRoot, 'rules'), destRoot: path.join(skillDir, 'references', 'rules') },
     { srcRoot: path.join(repoRoot, 'templates'), destRoot: path.join(skillDir, 'references', 'templates') },
     { srcRoot: path.join(repoRoot, 'checklists'), destRoot: path.join(skillDir, 'references', 'checklists') },
-    { srcRoot: path.join(repoRoot, 'tools'), destRoot: path.join(skillDir, 'scripts') }
+    { srcRoot: path.join(repoRoot, 'tools'), destRoot: path.join(skillDir, 'scripts') },
+    { srcRoot: path.join(repoRoot, 'queries'), destRoot: path.join(skillDir, 'scripts', 'queries') }
   ];
 
   const sourceToDest = new Map();
@@ -195,9 +196,23 @@ export function buildSkillBundle(skillDir, repoRoot = REPO_ROOT) {
   const skillMd = buildSkillBodyFromAgents(repoRoot, skillMdDest, sourceToDest);
   fs.writeFileSync(skillMdDest, skillMd, 'utf8');
 
+  let bundledDeps = 0;
+  if (selfContained) {
+    for (const pkg of ['web-tree-sitter', 'tree-sitter-wasms']) {
+      const srcPkg = path.join(repoRoot, 'node_modules', pkg);
+      if (!fs.existsSync(srcPkg)) {
+        throw new Error(`--self-contained requires \`npm install\` first (missing: ${srcPkg})`);
+      }
+      const destPkg = path.join(skillDir, 'scripts', 'node_modules', pkg);
+      fs.cpSync(srcPkg, destPkg, { recursive: true });
+      bundledDeps++;
+    }
+  }
+
   return {
     skillDir,
-    fileCount: filePairs.length + 1
+    fileCount: filePairs.length + 1,
+    bundledDeps
   };
 }
 
@@ -251,13 +266,27 @@ export function verifySkillBundle(skillDir, repoRoot = REPO_ROOT) {
     }
   }
 
-  // Syntax-check exported JS / MJS scripts
-  const jsFiles = allFiles.filter(f => f.endsWith('.js') || f.endsWith('.mjs'));
+  // Syntax-check exported JS / MJS scripts (skip bundled node_modules)
+  const jsFiles = allFiles.filter(f =>
+    (f.endsWith('.js') || f.endsWith('.mjs')) &&
+    !f.split(path.sep).includes('node_modules')
+  );
   for (const sf of jsFiles) {
     try {
       execFileSync(process.execPath, ['--check', sf], { stdio: 'pipe' });
     } catch (err) {
       errors.push(`JS syntax check failed for ${path.relative(skillDir, sf)}: ${err.message}`);
+    }
+  }
+
+  // Verify every .scm query in repo was exported and is non-empty
+  const srcQueriesDir = path.join(repoRoot, 'queries');
+  const scmFiles = walkFiles(srcQueriesDir).filter(f => f.endsWith('.scm'));
+  for (const qf of scmFiles) {
+    const relQ = path.relative(srcQueriesDir, qf);
+    const destQ = path.join(skillDir, 'scripts', 'queries', relQ);
+    if (!fs.existsSync(destQ) || fs.statSync(destQ).size === 0) {
+      errors.push(`Missing or empty exported query: scripts/queries/${relQ}`);
     }
   }
 
@@ -278,7 +307,7 @@ export function verifySkillBundle(skillDir, repoRoot = REPO_ROOT) {
   return {
     ok: errors.length === 0,
     errors,
-    stats: { mdFiles: mdFiles.length, links: linkCount, scripts: jsFiles.length }
+    stats: { mdFiles: mdFiles.length, links: linkCount, scripts: jsFiles.length, queries: scmFiles.length }
   };
 }
 
