@@ -1,0 +1,325 @@
+import fs from 'fs';
+import path from 'path';
+import {
+  CALL_IGNORE,
+  DEFAULT_TEST_GLOBS,
+  MAX_CALLER_AST_FILES,
+  MAX_TARGETED_DEF_FILES,
+  isCodeFile
+} from './constants.mjs';
+import {
+  candidateFilePriority,
+  classifyFile,
+  escapeRegExp,
+  normalizeRelPath,
+  prefilterFiles,
+  readText
+} from './config-fs.mjs';
+import { enclosingSymbol } from '../_ast.mjs';
+
+export function normalizeSymQuery(query) {
+  return query
+    .trim()
+    .split('@')[0]
+    .replace(/\(.*\)$/, '')
+    .replace(/\/\d+$/, '')
+    .replace(/\./g, '::')
+    .replace(/:{3,}/g, '::');
+}
+
+export function stripTemplateArgs(symStr) {
+  return symStr.replace(/<[^<>]*>/g, '');
+}
+
+export function matchSymbolRank(sym, query) {
+  if (sym.qualname === query) return 1;
+  if (sym.qualname.endsWith(`::${query}`)) return 2;
+  if (sym.name === query) return 3;
+  const qLower = query.toLowerCase();
+  if (sym.qualname.toLowerCase() === qLower) return 4;
+  if (sym.name.toLowerCase() === qLower) return 5;
+  if (!query.includes('<') && sym.qualname.includes('<')) {
+    const baseQual = stripTemplateArgs(sym.qualname);
+    const baseName = stripTemplateArgs(sym.name);
+    if (baseQual === query) return 2.5;
+    if (baseQual.endsWith(`::${query}`)) return 2.7;
+    if (baseName === query) return 3.5;
+    if (baseName.toLowerCase() === qLower) return 5.5;
+  }
+  return 0;
+}
+
+export async function resolveSymbolTargets(root, cfg, item, allFiles, cache) {
+  const testGlobs = cfg.classify.test;
+
+  if (item.includes('::')) {
+    const sep = item.indexOf('::');
+    const leftNorm = normalizeRelPath(item.slice(0, sep));
+    const right = item.slice(sep + 2);
+    const candidatePath = path.join(root, leftNorm);
+    if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()) {
+      const query = normalizeSymQuery(right);
+      const { symbols } = await cache.get(leftNorm);
+      const matches = symbols
+        .map(sym => ({ rank: matchSymbolRank(sym, query), rel: leftNorm, sym }))
+        .filter(x => x.rank > 0)
+        .sort((a, b) => a.rank - b.rank || a.sym.qualname.length - b.sym.qualname.length || a.sym.line - b.sym.line);
+      return { scoped: true, scopedFile: leftNorm, label: `${leftNorm}::${query}`, matches };
+    }
+  }
+
+  const query = normalizeSymQuery(item);
+  const parts = query.split('::').filter(Boolean);
+  const shortBase = stripTemplateArgs(parts[parts.length - 1] || query);
+  const ownerBase = parts.length >= 2 ? stripTemplateArgs(parts[parts.length - 2]) : '';
+  const codeFiles = allFiles.filter(isCodeFile);
+
+  const filterTokens = ownerBase && ownerBase.length >= 2 && ownerBase !== shortBase
+    ? [ownerBase, shortBase]
+    : [shortBase];
+
+  let candidates = prefilterFiles(root, codeFiles, filterTokens, {
+    wordBoundary: true,
+    ignoreCase: false,
+    andMode: filterTokens.length > 1
+  });
+
+  if (!candidates.length) {
+    candidates = prefilterFiles(root, codeFiles, [shortBase], {
+      wordBoundary: true,
+      ignoreCase: true,
+      andMode: false
+    });
+  }
+
+  candidates.sort((a, b) =>
+    candidateFilePriority(a, testGlobs) - candidateFilePriority(b, testGlobs) || a.localeCompare(b)
+  );
+
+  const toParse = candidates.slice(0, MAX_TARGETED_DEF_FILES);
+  const matches = [];
+  for (const rel of toParse) {
+    const { symbols } = await cache.get(rel);
+    for (const sym of symbols) {
+      const rank = matchSymbolRank(sym, query);
+      if (rank > 0) matches.push({ rank, rel, sym });
+    }
+  }
+
+  matches.sort((a, b) =>
+    a.rank - b.rank ||
+    candidateFilePriority(a.rel, testGlobs) - candidateFilePriority(b.rel, testGlobs) ||
+    a.sym.qualname.length - b.sym.qualname.length ||
+    a.rel.localeCompare(b.rel) ||
+    a.sym.line - b.sym.line
+  );
+  return { scoped: false, label: item, matches, prefilterSkipped: Math.max(0, candidates.length - toParse.length) };
+}
+
+export async function resolveAstCallees(root, cfg, defRel, sym, fileAnalysis, allFiles, cache, maxCallees) {
+  const rawCalls = (fileAnalysis.calls || []).filter(c => c.line >= sym.line && c.line <= sym.end_line);
+  const uniqueNames = [];
+  const seen = new Set();
+  for (const c of rawCalls) {
+    if (!c.name || c.name === sym.name || c.name.length < 3 || CALL_IGNORE.has(c.name) || seen.has(c.name)) continue;
+    seen.add(c.name);
+    uniqueNames.push(c.name);
+  }
+  if (!uniqueNames.length) {
+    return { shown: [], hidden: 0, exactCount: 0, ambigCount: 0 };
+  }
+
+  const byName = new Map();
+  const addSyms = (rel, syms) => {
+    for (const s of syms) {
+      if (!seen.has(s.name)) continue;
+      if (!byName.has(s.name)) byName.set(s.name, []);
+      const arr = byName.get(s.name);
+      if (!arr.some(x => x.rel === rel && x.sym.line === s.line && x.sym.qualname === s.qualname)) {
+        arr.push({ rel, sym: s });
+      }
+    }
+  };
+
+  addSyms(defRel, fileAnalysis.symbols);
+  for (const [rel, entry] of Object.entries(cache.disk.files)) {
+    if (rel === defRel || !Array.isArray(entry.symbols)) continue;
+    addSyms(rel, entry.symbols);
+  }
+
+  const unresolved = uniqueNames.filter(n => !byName.has(n)).slice(0, 14);
+  if (unresolved.length) {
+    const codeFiles = allFiles.filter(isCodeFile);
+    const hitFiles = prefilterFiles(root, codeFiles, unresolved, { wordBoundary: true, ignoreCase: false, andMode: false });
+    const testGlobs = cfg.classify.test;
+    hitFiles.sort((a, b) => candidateFilePriority(a, testGlobs) - candidateFilePriority(b, testGlobs) || a.localeCompare(b));
+    const parseCap = Math.min(hitFiles.length, 35);
+    for (let i = 0; i < parseCap; i++) {
+      const rel = hitFiles[i];
+      const info = await cache.get(rel);
+      addSyms(rel, info.symbols);
+    }
+  }
+
+  const resolved = [];
+  let exactCount = 0;
+  let ambigCount = 0;
+  for (const name of uniqueNames) {
+    const defs = byName.get(name);
+    if (!defs || !defs.length) continue;
+    if (defs.length === 1) {
+      exactCount++;
+      resolved.push({ exact: true, line: `  ${defs[0].sym.qualname}  (${defs[0].rel}:${defs[0].sym.line})` });
+    } else {
+      ambigCount++;
+      const preview = defs.slice(0, 2).map(d => `${d.rel}:${d.sym.line}`).join(', ');
+      const more = defs.length > 2 ? ` +${defs.length - 2}` : '';
+      resolved.push({ exact: false, line: `  ${name}  (ambiguous ${defs.length}: ${preview}${more})` });
+    }
+  }
+
+  resolved.sort((a, b) => Number(b.exact) - Number(a.exact) || a.line.localeCompare(b.line));
+  return {
+    shown: resolved.slice(0, maxCallees).map(r => r.line),
+    hidden: Math.max(0, resolved.length - maxCallees),
+    exactCount,
+    ambigCount
+  };
+}
+
+export function dirBucket(rel) {
+  const d = path.posix.dirname(rel);
+  if (d === '.') return '.';
+  return d.split('/').slice(0, 2).join('/');
+}
+
+export function balanceByBucket(items, limit) {
+  if (items.length <= limit || limit <= 0) return items.slice(0, Math.max(0, limit));
+  const groups = new Map();
+  for (const it of items) {
+    if (!groups.has(it.bucket)) groups.set(it.bucket, []);
+    groups.get(it.bucket).push(it);
+  }
+  if (groups.size <= 1) return items.slice(0, limit);
+  const keys = [...groups.keys()];
+  const out = [];
+  let round = 0;
+  while (out.length < limit) {
+    let added = false;
+    for (const k of keys) {
+      const arr = groups.get(k);
+      if (round < arr.length) {
+        out.push(arr[round]);
+        added = true;
+        if (out.length >= limit) break;
+      }
+    }
+    if (!added) break;
+    round++;
+  }
+  return out;
+}
+
+export async function collectTargetedAstCallers(root, allFiles, cache, defFile, sym, maxCallers, testGlobs = DEFAULT_TEST_GLOBS) {
+  const esc = escapeRegExp(sym.name);
+  const wordRe = new RegExp(`\\b${esc}\\b`);
+  const codeRe = sym.kind === 'method' && sym.name.length <= 3
+    ? new RegExp(`(?:\\.|->|::)\\s*${esc}\\b|\\b${esc}\\s*\\(`)
+    : wordRe;
+
+  const matchedFiles = prefilterFiles(root, allFiles, [sym.name], { wordBoundary: true, ignoreCase: false });
+
+  const prodFiles = [];
+  const testFiles = [];
+  const docFiles = [];
+  for (const rel of matchedFiles) {
+    const cls = classifyFile(rel, testGlobs);
+    if (cls === 'doc') docFiles.push({ bucket: dirBucket(rel), rel });
+    else if (cls === 'test') testFiles.push({ bucket: dirBucket(rel), rel });
+    else prodFiles.push({ bucket: dirBucket(rel), rel });
+  }
+
+  const balancedProdRels = balanceByBucket(prodFiles, prodFiles.length).map(x => x.rel);
+  const balancedTestRels = balanceByBucket(testFiles, testFiles.length).map(x => x.rel);
+  const orderedRels = [...balancedProdRels, ...balancedTestRels, ...docFiles.map(x => x.rel)];
+
+  const productCallers = [];
+  const testCallers = [];
+  const docCallers = [];
+  const bucketCounts = new Map();
+  const seen = new Set();
+  let totalHits = 0;
+  let astParsedFiles = 0;
+  const astFileCap = Math.min(MAX_CALLER_AST_FILES, Math.max(12, maxCallers * 2 + 8));
+
+  for (const rel of orderedRels) {
+    const text = readText(root, rel);
+    if (text === null) continue;
+    const cls = classifyFile(rel, testGlobs);
+    const isCode = cls !== 'doc';
+    const lines = text.split(/\r?\n/);
+
+    const rawHits = [];
+    for (let i = 0; i < lines.length; i++) {
+      const lnNo = i + 1;
+      if (rel === defFile && lnNo >= sym.line && lnNo <= sym.end_line) continue;
+      if (isCode ? codeRe.test(lines[i]) : wordRe.test(lines[i])) rawHits.push([lnNo, lines[i]]);
+    }
+    if (!rawHits.length) continue;
+
+    const bKey = dirBucket(rel);
+    let hitLines = rawHits;
+    let fileSyms = null;
+
+    if (isCode && astParsedFiles < astFileCap) {
+      astParsedFiles++;
+      const info = await cache.get(rel, { includeCodeLines: true });
+      fileSyms = info.symbols;
+      if (info.codeLines) {
+        hitLines = rawHits.filter(([lnNo]) => {
+          const cleaned = info.codeLines[lnNo - 1];
+          return cleaned && codeRe.test(cleaned);
+        });
+      }
+    }
+    if (!hitLines.length) continue;
+
+    const bucketArr = cls === 'doc' ? docCallers : cls === 'test' ? testCallers : productCallers;
+    for (const [lnNo, lnText] of hitLines) {
+      totalHits++;
+      const owner = fileSyms ? (enclosingSymbol(fileSyms, lnNo) || '(top-level)') : '(lexical)';
+      const key = `${rel}::${owner}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      let snippet = lnText.trim();
+      if (snippet.length > 90) snippet = `${snippet.slice(0, 89)}…`;
+      const row = `  ${rel}:${lnNo}  [${owner}]  ${snippet}`;
+      bucketArr.push({ bucket: bKey, row });
+      if (cls !== 'doc' && cls !== 'test') {
+        bucketCounts.set(bKey, (bucketCounts.get(bKey) || 0) + 1);
+      }
+    }
+  }
+
+  const pickedProd = balanceByBucket(productCallers, maxCallers);
+  const remAfterProd = Math.max(0, maxCallers - pickedProd.length);
+  const pickedTest = balanceByBucket(testCallers, remAfterProd);
+  const remAfterTest = Math.max(0, remAfterProd - pickedTest.length);
+  const pickedDoc = docCallers.slice(0, remAfterTest);
+  const shown = [...pickedProd, ...pickedTest, ...pickedDoc].map(x => x.row);
+  const uniqueTotal = productCallers.length + testCallers.length + docCallers.length;
+  const topBuckets = [...bucketCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 6);
+
+  return {
+    shown,
+    uniqueTotal,
+    productCount: productCallers.length,
+    testCount: testCallers.length,
+    docCount: docCallers.length,
+    topBuckets,
+    hidden: Math.max(0, uniqueTotal - shown.length),
+    totalHits
+  };
+}

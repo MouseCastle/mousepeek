@@ -121,8 +121,9 @@ mousepeek/
 │       ├── native-tools.md          # Parallel grep/read batching without CLI
 │       └── cli-accelerated.md       # mousepeek CLI mapping & LSP boundary guide
 ├── tools/
-│   ├── mousepeek.mjs                # 2-stage targeted AST CLI (find / peek / refs / changed)
-│   └── _ast.mjs                     # Lazy Tree-sitter WASM engine + generic C/C++ macro masker
+│   ├── mousepeek.mjs                # Thin CLI entrypoint & command router
+│   ├── _ast.mjs                     # Lazy Tree-sitter WASM runtime & public facade
+│   └── lib/                         # Modular constants, config/fs, atomic cache, format, symbols, AST helpers & commands/
 ├── queries/
 │   └── *.scm                        # Declarative symbol, call, import, comment, and uncertainty queries
 ├── test/
