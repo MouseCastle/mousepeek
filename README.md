@@ -50,8 +50,8 @@ node tools/mousepeek.mjs peek --root /path/to/repo SessionManager::refresh
 node tools/mousepeek.mjs refs --root /path/to/repo --path src/auth --code-only --no-tests refresh_token revoke_token
 node tools/mousepeek.mjs refs --root /path/to/repo --code-only --no-tests --and write Storage
 
-# Post-edit verification: added / edited / removed symbols vs HEAD
-node tools/mousepeek.mjs changed --root /path/to/repo
+# Post-edit verification: leaf symbol diffs + compact diff preview + bounded 1-hop callers
+node tools/mousepeek.mjs changed --root /path/to/repo --product-only
 ```
 
 ### Example Output (`skeleton` & `peek`)
@@ -76,6 +76,53 @@ node tools/mousepeek.mjs changed --root /path/to/repo
 # imports (1): ./client
 # summary: callers product 0 / test 0 / docs 0 (lexical 0 lines) | callees exact 1 / ambig 0 | full lexical check: refs refresh
 ```
+
+## Benchmarks
+
+Measured against four pinned public repositories across C++, TypeScript, Python, and Rust (`opencv@32eb7ee` 10-module checkout, `vite@38cc8c9`, `django@27c5302`, `ripgrep@3e85c6c`) using Node.js and `rg 14.1.1` as a strong lexical baseline.
+
+### 1. Deterministic CLI Compression & Latency
+
+Comparing reading three large core files directly vs `mousepeek find skeleton`, plus literal whole-word `rg -n -w` vs `mousepeek refs --product-only`:
+
+| Repository (Commit / Lang) | Supported Files | 3 Core Files (Lines / Size) | `skeleton` Output | Reduction | `skeleton` Cold / Warm | `rg -n -w` vs `refs` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`opencv`** (`32eb7ee` / C++, 10 modules) | 1,933 | 9,942 L / 508.4 KB | 8.6 KB | **-98.3%** | 456ms / 100ms | 574ms vs 903ms |
+| **`django`** (`27c5302` / Python) | 3,889 | 8,471 L / 357.8 KB | 8.4 KB | **-97.6%** | 201ms / 106ms | 2,156ms vs 1,659ms |
+| **`vite`** (`38cc8c9` / TypeScript) | 2,236 | 2,434 L / 74.7 KB | 4.8 KB | **-93.6%** | 228ms / 96ms | 493ms vs 842ms |
+| **`ripgrep`** (`3e85c6c` / Rust) | 149 | 2,304 L / 86.4 KB | 7.2 KB | **-91.7%** | 151ms / 96ms | 117ms vs 325ms |
+
+### 2. C++ Macro Masking Recovery (`opencv@32eb7ee`)
+
+Raw `tree-sitter-cpp` often collapses on declaration attribute macros (`CV_EXPORTS_W`, `CV_WRAP`, `CV_FINAL`). Generic 1:1 offset-preserving macro masking recovers structure without a C++ preprocessor:
+
+| Header | Lines | Raw `ERROR` Nodes | `mousepeek` `ERROR` Nodes | Reduction | Extracted Classes (Raw -> `mousepeek`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `core.hpp` | 3,566 | 172 | 7 | **-95.9%** | 9 -> 23 |
+| `persistence.hpp` | 1,289 | 78 | 3 | **-96.2%** | 11 -> 8 (false splits removed) |
+| `imgproc.hpp` | 4,710 | 228 | 4 | **-98.2%** | 8 -> 8 (239 symbols) |
+| `dnn.hpp` | 2,164 | 341 | 46 | **-86.5%** | 18 -> 20 |
+
+### 3. End-to-End Agent Comparison vs Strong `rg` Baseline
+
+Both arms used the same `flash` model, identical pre-change analysis prompts, and cold caches. The baseline used `rg 14.1.1` with explicit instructions to use targeted line-range reads (not naive whole-file reads); `mousepeek` runs include Turn-1 rule-loading tokens. Every run listed below achieved 100% recall with 0 false positives.
+
+| Scenario (Repo / Scope) | Arm | Turns | Tool Calls | Peak Context | Total Tokens | Wall Time |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **Blind discovery** (`django`, `QuerySet.iterator()` streaming & backend audit, 3,889 files) | Strong `rg` | 19 | 48 | 62.3k | 674.7k | 114s |
+| | `mousepeek` | **11 (-42.1%)** | **23 (-52.1%)** | **56.8k (-8.9%)** | **378.7k (-43.9%)** | **111s (-2.6%)** |
+| **Cross-module & macro discovery** (`opencv`, `cv::Algorithm` 10-module audit, 1,933 files) | Strong `rg` | 12 | 37 | 56.5k | 449.4k | **105s** |
+| | `mousepeek` | **9 (-25.0%)** | **24 (-35.1%)** | **51.6k (-8.7%)** | **303.3k (-32.5%)** | 107s (+1.9%) |
+| **Known-path pipeline** (`vite`, `PluginContainer` + `ModuleGraph`, 2,236 files) | Strong `rg` | 14 | **32** | 73.2k | 598.7k | **81s** |
+| | `mousepeek` | **12 (-14.3%)** | 44 (+37.5%) | **71.7k (-2.1%)** | **472.5k (-21.1%)** | 114s (+40.7%) |
+| **Known-path audit** (`django`, `SQLCompiler` subclasses, 3,889 files) | Strong `rg` | **8** | **28** | **51.2k** | **246.0k** | **59s** |
+| | `mousepeek` | 11 (+37.5%) | 39 (+39.3%) | 57.2k (+11.7%) | 360.5k (+46.5%) | 116s (+96.6%) |
+| **Small workspace** (`ripgrep`, `Matcher` / `Sink` crates, 149 files) | Strong `rg` | 16 | **26** | **70.9k** | 688.1k | **89s** |
+| | `mousepeek` | **13 (-18.8%)** | 47 (+80.8%) | 79.2k (+11.6%) | **549.2k (-20.2%)** | 131s (+47.2%) |
+
+**Takeaway — When `mousepeek` helps vs when `rg` alone is enough:**
+- **Clear win for `mousepeek`**: Unfamiliar large codebases (`1,000+` files), blind discovery without known file paths, macro-heavy C/C++ headers, and multi-module hierarchy/impact scoping where reading raw files causes long loops.
+- **`rg` + targeted reads is often faster**: Small repos (< 250 files), pure literal string lookups, or short known-path tasks (< 10 turns) where upfront rule loading (~3–4k tokens) and per-call Node.js startup outweigh structural compression, or closure-heavy files where falling back to many raw `read_file` calls pays both costs.
 
 ## Components
 

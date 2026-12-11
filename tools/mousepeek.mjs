@@ -10,7 +10,7 @@
  *   mousepeek find limits [--root DIR] [--session ID]
  *   mousepeek peek [--root DIR] [--callers N|--no-callers] [--callees N|--no-callees] [--body-lines N] TARGET...
  *   mousepeek refs [--root DIR] [--path|-p DIR|FILE] [--exclude|-x SUBSTR] [--code-only] [--no-tests|--product-only] [--and] [--regex|-E] [--limit N] [--substring] [-i|--ignore-case] WORD...
- *   mousepeek changed [--root DIR] [--base-ref REF]
+ *   mousepeek changed [--root DIR] [--base-ref REF] [--callers N|--no-impact] [--product-only] [--path|-p DIR|FILE] [--exclude|-x SUBSTR]
  */
 import fs from 'fs';
 import path from 'path';
@@ -34,7 +34,7 @@ function usage() {
     '  mousepeek find limits [--root DIR] [--session ID]',
     '  mousepeek peek [--root DIR] [--callers N|--no-callers] [--callees N|--no-callees] [--body-lines N] TARGET...',
     '  mousepeek refs [--root DIR] [--path|-p DIR|FILE] [--exclude|-x SUBSTR] [--code-only] [--no-tests|--product-only] [--and] [--regex|-E] [--limit N] [--substring] [-i] WORD...',
-    '  mousepeek changed [--root DIR] [--base-ref REF]'
+    '  mousepeek changed [--root DIR] [--base-ref REF] [--callers N|--no-impact] [--product-only] [--path|-p DIR|FILE] [--exclude|-x SUBSTR]'
   ].join('\n'));
 }
 
@@ -62,6 +62,7 @@ function parseCli(argv) {
     paths: [],
     excludes: [],
     baseRef: 'HEAD',
+    noImpact: false,
     help: false
   };
   const pos = [];
@@ -87,6 +88,7 @@ function parseCli(argv) {
     else if (a === '--regex' || a === '-E') opts.regex = true;
     else if ((a === '--path' || a === '-p') && i + 1 < argv.length) opts.paths.push(argv[++i]);
     else if ((a === '--exclude' || a === '-x') && i + 1 < argv.length) opts.excludes.push(argv[++i]);
+    else if (a === '--no-impact') opts.noImpact = true;
     else if (a === '--base-ref' && i + 1 < argv.length) opts.baseRef = argv[++i];
     else if (a.startsWith('-')) die(`Unknown option: ${a}`);
     else pos.push(a);
@@ -125,7 +127,7 @@ async function main() {
       if (!rest.length) die('Pass at least one word or pattern to refs.');
       await cmdRefs(root, cfg, rest, opts);
     } else if (cmd === 'changed') {
-      await cmdChanged(root, cfg, opts.baseRef);
+      await cmdChanged(root, cfg, opts.baseRef, opts);
     } else {
       usage();
       process.exit(2);

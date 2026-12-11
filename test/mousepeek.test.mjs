@@ -188,6 +188,60 @@ describe('CLI end-to-end smoke tests on edge-case fixtures', () => {
     const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
     assert.ok(parsed.files && Object.keys(parsed.files).length >= 3);
   });
+
+  it('changed reports leaf edited symbols (drops unchanged outer class), recursive calls, and multi-call impact', () => {
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-changed-'));
+    try {
+      const git = (...args) => execFileSync('git', args, { cwd: repoDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      git('init');
+      git('config', 'user.email', 'test@example.com');
+      git('config', 'user.name', 'Test User');
+      fs.writeFileSync(path.join(repoDir, 'graph.ts'), [
+        'export class Graph {',
+        '  invalidate(node: string) {',
+        '    if (node) this.invalidate("");',
+        '  }',
+        '}',
+        ''
+      ].join('\n'));
+      fs.writeFileSync(path.join(repoDir, 'caller.ts'), [
+        'import { Graph } from "./graph";',
+        'export function run(g: Graph) {',
+        '  g.invalidate("a");',
+        '  g.invalidate("b");',
+        '}',
+        ''
+      ].join('\n'));
+      git('add', '.');
+      git('commit', '-m', 'init');
+
+      // Signature edit inside Graph::invalidate only
+      fs.writeFileSync(path.join(repoDir, 'graph.ts'), [
+        'export class Graph {',
+        '  invalidate(node: string, reason: string) {',
+        '    if (node) this.invalidate("");',
+        '  }',
+        '}',
+        ''
+      ].join('\n'));
+
+      const env = { MOUSEPEEK_STATE_DIR: tmpState };
+      const out = runCli(['changed', '--root', repoDir, '--product-only'], env);
+      assert.match(out, /~1 edited/);
+      assert.match(out, /Graph::invalidate/);
+      assert.doesNotMatch(out, /class\s+Graph\b/);
+      assert.match(out, /diff\s+\+.*reason: string/);
+      assert.match(out, /graph\.ts:3\s+\[Graph::invalidate\]/);
+      assert.match(out, /caller\.ts:3\s+\[run\]/);
+      assert.match(out, /caller\.ts:4\s+\[run\]/);
+
+      const noImp = runCli(['changed', '--root', repoDir, '--no-impact'], env);
+      assert.match(noImp, /Graph::invalidate/);
+      assert.doesNotMatch(noImp, /## Impact/);
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Offline 4-way BypassGuard analyzer', () => {

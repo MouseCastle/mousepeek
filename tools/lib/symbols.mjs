@@ -220,23 +220,53 @@ export function balanceByBucket(items, limit) {
   return out;
 }
 
-export async function collectTargetedAstCallers(root, allFiles, cache, defFile, sym, maxCallers, testGlobs = DEFAULT_TEST_GLOBS) {
+export async function collectTargetedAstCallers(
+  root,
+  allFiles,
+  cache,
+  defFile,
+  sym,
+  maxCallers,
+  testGlobs = DEFAULT_TEST_GLOBS,
+  options = {}
+) {
+  const {
+    dedupeByOwner = true,
+    includeRecursive = false,
+    productOnly = false,
+    paths = [],
+    excludes = []
+  } = options;
   const esc = escapeRegExp(sym.name);
   const wordRe = new RegExp(`\\b${esc}\\b`);
+  const callRe = new RegExp(`\\b${esc}\\s*\\(`);
   const codeRe = sym.kind === 'method' && sym.name.length <= 3
     ? new RegExp(`(?:\\.|->|::)\\s*${esc}\\b|\\b${esc}\\s*\\(`)
     : wordRe;
 
-  const matchedFiles = prefilterFiles(root, allFiles, [sym.name], { wordBoundary: true, ignoreCase: false });
+  let scopeFiles = allFiles;
+  if (paths.length) {
+    const normPaths = paths.map(p => p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, ''));
+    scopeFiles = scopeFiles.filter(f => normPaths.some(p => f === p || f.startsWith(`${p}/`)));
+  }
+  if (excludes.length) {
+    scopeFiles = scopeFiles.filter(f => !excludes.some(ex => f.includes(ex)));
+  }
+
+  const matchedFiles = prefilterFiles(root, scopeFiles, [sym.name], { wordBoundary: true, ignoreCase: false });
 
   const prodFiles = [];
   const testFiles = [];
   const docFiles = [];
   for (const rel of matchedFiles) {
     const cls = classifyFile(rel, testGlobs);
-    if (cls === 'doc') docFiles.push({ bucket: dirBucket(rel), rel });
-    else if (cls === 'test') testFiles.push({ bucket: dirBucket(rel), rel });
-    else prodFiles.push({ bucket: dirBucket(rel), rel });
+    if (cls === 'doc') {
+      if (!productOnly) docFiles.push({ bucket: dirBucket(rel), rel });
+    } else if (cls === 'test') {
+      if (!productOnly) testFiles.push({ bucket: dirBucket(rel), rel });
+    } else {
+      prodFiles.push({ bucket: dirBucket(rel), rel });
+    }
   }
 
   const balancedProdRels = balanceByBucket(prodFiles, prodFiles.length).map(x => x.rel);
@@ -262,7 +292,13 @@ export async function collectTargetedAstCallers(root, allFiles, cache, defFile, 
     const rawHits = [];
     for (let i = 0; i < lines.length; i++) {
       const lnNo = i + 1;
-      if (rel === defFile && lnNo >= sym.line && lnNo <= sym.end_line) continue;
+      if (rel === defFile && lnNo >= sym.line && lnNo <= sym.end_line) {
+        if (!includeRecursive || lnNo === sym.line) continue;
+        if (callRe.test(lines[i]) && !/^\s*(?:export\s+)?(?:async\s+)?(?:function|def|fn|virtual|static|public|private|protected)\b/.test(lines[i])) {
+          rawHits.push([lnNo, lines[i]]);
+        }
+        continue;
+      }
       if (isCode ? codeRe.test(lines[i]) : wordRe.test(lines[i])) rawHits.push([lnNo, lines[i]]);
     }
     if (!rawHits.length) continue;
@@ -288,7 +324,7 @@ export async function collectTargetedAstCallers(root, allFiles, cache, defFile, 
     for (const [lnNo, lnText] of hitLines) {
       totalHits++;
       const owner = fileSyms ? (enclosingSymbol(fileSyms, lnNo) || '(top-level)') : '(lexical)';
-      const key = `${rel}::${owner}`;
+      const key = dedupeByOwner ? `${rel}::${owner}` : `${rel}:${lnNo}`;
       if (seen.has(key)) continue;
       seen.add(key);
       let snippet = lnText.trim();

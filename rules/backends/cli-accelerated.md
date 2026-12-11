@@ -37,15 +37,15 @@ mousepeek find limits [--session ID]
 # Lexical / regex reference search with path scoping, exclusions, OR/AND, regex, AST code-only, no-tests, enclosing symbol
 mousepeek refs [--path|-p <dir|file>] [--exclude|-x <path|substr>] [--code-only] [--no-tests|--product-only] [--and] [--regex|-E] [--limit 80] [--substring] [-i] <word|pattern>...
 
-# Added / edited / removed symbols vs HEAD (or --base-ref)
-mousepeek changed [--base-ref HEAD]
+# Added / edited / removed symbols + 1-hop callers impact vs HEAD (or --base-ref)
+mousepeek changed [--base-ref HEAD] [--callers N|--no-impact] [--product-only] [--path|-p <dir|file>] [--exclude|-x <substr>]
 ```
 
 - `refs` reads live files and prints matches ordered **product -> test -> generated -> docs** with enclosing symbol `qualname`.
 - On large repos, combine `--path <dir|file>` (repeatable or comma-separated), `--code-only` (AST comment/string stripping), and `--no-tests` to cut noise immediately.
 - For high-frequency virtual methods (`read`/`write`) or multi-token signatures, filter in one call with `--and` (all tokens on the same line) or `-E`/`--regex`. If one file hogs the matches, follow the `# top matching file:` hint and re-run with `--exclude` / `-x <file>`.
 - Query multiple keywords together (`refs --path <dir> word1 word2`) instead of splitting calls. If exact matches return 0, `refs` hints partial-match counts for `--substring`.
-- `changed` computes symbol-level diffs across `git diff` and `git ls-files --others`.
+- `changed` computes leaf symbol-level diffs across `git diff` and `git ls-files --others`, and prints a compact diff preview + bounded 1-hop callers impact in one call (pass `--no-impact` for symbol list only).
 
 ## 3. Optional Repo Config & LSP Boundary
 

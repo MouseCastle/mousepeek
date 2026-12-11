@@ -49,9 +49,56 @@ node tools/mousepeek.mjs peek --root /path/to/repo SessionManager::refresh
 node tools/mousepeek.mjs refs --root /path/to/repo --path src/auth --code-only --no-tests refresh_token revoke_token
 node tools/mousepeek.mjs refs --root /path/to/repo --code-only --no-tests --and write Storage
 
-# 작업 완료 후: HEAD 대비 추가·수정·삭제된 심볼 요약
-node tools/mousepeek.mjs changed --root /path/to/repo
+# 작업 완료 후: HEAD 대비 리프 수정 심볼 + 컴팩트 diff 미리보기 + 1홉 제품 호출자 원샷 확인
+node tools/mousepeek.mjs changed --root /path/to/repo --product-only
 ```
+
+## 벤치마크
+
+4개 공개 오픈소스 저장소(`opencv@32eb7ee` 10개 모듈 체크아웃, `vite@38cc8c9`, `django@27c5302`, `ripgrep@3e85c6c`)를 대상으로 Node.js와 강한 어휘 기준선(`rg 14.1.1`) 대비 실측한 결과입니다.
+
+### 1. 결정적 CLI 출력 절감 및 실행 속도
+
+핵심 대형 파일 3개를 직접 읽는 크기와 `mousepeek find skeleton` 출력 크기, 그리고 단순 리터럴 검색(`rg -n -w` vs `mousepeek refs --product-only`) 비교입니다.
+
+| 저장소 (커밋 / 언어) | 지원 파일 | 핵심 3파일 원본 (줄 / 크기) | `skeleton` 출력 | 절감률 | `skeleton` 콜드 / 웜 | `rg -n -w` vs `refs` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`opencv`** (`32eb7ee` / C++, 10모듈) | 1,933 | 9,942줄 / 508.4 KB | 8.6 KB | **-98.3%** | 456ms / 100ms | 574ms vs 903ms |
+| **`django`** (`27c5302` / Python) | 3,889 | 8,471줄 / 357.8 KB | 8.4 KB | **-97.6%** | 201ms / 106ms | 2,156ms vs 1,659ms |
+| **`vite`** (`38cc8c9` / TypeScript) | 2,236 | 2,434줄 / 74.7 KB | 4.8 KB | **-93.6%** | 228ms / 96ms | 493ms vs 842ms |
+| **`ripgrep`** (`3e85c6c` / Rust) | 149 | 2,304줄 / 86.4 KB | 7.2 KB | **-91.7%** | 151ms / 96ms | 117ms vs 325ms |
+
+### 2. C++ 매크로 마스킹 복구율 (`opencv@32eb7ee`)
+
+일반 `tree-sitter-cpp`는 선언부 속성 매크로(`CV_EXPORTS_W`, `CV_WRAP`, `CV_FINAL`)에서 파싱이 자주 깨집니다. 전처리기 없이 1:1 오프셋을 유지하는 범용 마스킹으로 구조를 복구합니다.
+
+| 헤더 파일 | 줄 수 | Raw `ERROR` 노드 | `mousepeek` `ERROR` 노드 | 감소율 | 추출 클래스 (Raw -> `mousepeek`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `core.hpp` | 3,566 | 172 | 7 | **-95.9%** | 9 -> 23 |
+| `persistence.hpp` | 1,289 | 78 | 3 | **-96.2%** | 11 -> 8 (중복 오류 정리) |
+| `imgproc.hpp` | 4,710 | 228 | 4 | **-98.2%** | 8 -> 8 (239개 심볼) |
+| `dnn.hpp` | 2,164 | 341 | 46 | **-86.5%** | 18 -> 20 |
+
+### 3. 에이전트 E2E 비교 (Strong `rg` Baseline vs `mousepeek`)
+
+동일 `flash` 모델, 동일 실무 탐색 프롬프트, 콜드 캐시 조건에서 측정했습니다. 대조군은 단순 전체 파일 읽기가 아니라 `rg 14.1.1` + 라인 범위 읽기를 명시적으로 지시한 강한 기준선이며, `mousepeek` 군에는 첫 턴 규칙 파일 로딩 토큰까지 그대로 포함했습니다. 아래 모든 실행은 100% Recall / 0 오탐을 달성했습니다.
+
+| 시나리오 (저장소 / 범위) | 실험군 | 턴 수 | 툴 호출 | Peak 컨텍스트 | 총 토큰 | 소요 시간 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **경로 미제시 Blind 탐색** (`django`, `QuerySet.iterator()` 스트리밍 및 백엔드 감사, 3,889파일) | Strong `rg` | 19 | 48 | 62.3k | 674.7k | 114s |
+| | `mousepeek` | **11 (-42.1%)** | **23 (-52.1%)** | **56.8k (-8.9%)** | **378.7k (-43.9%)** | **111s (-2.6%)** |
+| **멀티모듈 및 매크로 탐색** (`opencv`, `cv::Algorithm` 10개 모듈 감사, 1,933파일) | Strong `rg` | 12 | 37 | 56.5k | 449.4k | **105s** |
+| | `mousepeek` | **9 (-25.0%)** | **24 (-35.1%)** | **51.6k (-8.7%)** | **303.3k (-32.5%)** | 107s (+1.9%) |
+| **경로 제시 파이프라인** (`vite`, `PluginContainer` + `ModuleGraph`, 2,236파일) | Strong `rg` | 14 | **32** | 73.2k | 598.7k | **81s** |
+| | `mousepeek` | **12 (-14.3%)** | 44 (+37.5%) | **71.7k (-2.1%)** | **472.5k (-21.1%)** | 114s (+40.7%) |
+| **경로 제시 컴파일러 감사** (`django`, `SQLCompiler` 서브클래스, 3,889파일) | Strong `rg` | **8** | **28** | **51.2k** | **246.0k** | **59s** |
+| | `mousepeek` | 11 (+37.5%) | 39 (+39.3%) | 57.2k (+11.7%) | 360.5k (+46.5%) | 116s (+96.6%) |
+| **소규모 워크스페이스** (`ripgrep`, `Matcher` / `Sink` 크레이트, 149파일) | Strong `rg` | 16 | **26** | **70.9k** | 688.1k | **89s** |
+| | `mousepeek` | **13 (-18.8%)** | 47 (+80.8%) | 79.2k (+11.6%) | **549.2k (-20.2%)** | 131s (+47.2%) |
+
+**정리 — 언제 `mousepeek`이 유리하고, 언제 `rg`만으로 충분한가:**
+- **`mousepeek`이 확실히 유리한 경우**: 1,000파일 이상의 생소한 대형 코드베이스, 파일 경로를 모르는 Blind 탐색, 매크로가 많은 C/C++ 헤더, 멀티모듈 상속/영향 범위 파악처럼 원본 파일 읽기가 긴 루프로 이어지는 작업
+- **`rg` + 라인 범위 읽기가 더 빠를 수 있는 경우**: 250파일 미만의 소형 저장소, 단순 리터럴 문자열 검색, 이미 파일 경로와 심볼명을 알고 들어가는 10턴 미만의 짧은 작업(첫 턴 규칙 로딩 ~3~4k 토큰과 Node.js 호출 기동 비용이 더 클 수 있음), 또는 클로저 중심 대형 파일에서 `read_file` 우회가 많이 섞여 이중 비용이 드는 경우
 
 ## 구성 요소
 
