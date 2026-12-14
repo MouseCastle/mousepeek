@@ -236,6 +236,11 @@ Instead of bloating `AGENTS.md` whenever a language edge case appears, `mousepee
 
 Found a missed symbol or broken span? Open an issue using the **Parser / Query Miss** template with a 5–15 line snippet.
 
+## Related Projects
+
+- [`mousepad`](https://github.com/MouseCastle/mousepad) — SSOT document & diagram toolkit sharing the same progressive-disclosure Skill/Plugin architecture.
+- [`mousetrap`](https://github.com/MouseCastle/mousetrap) — Zero-dependency mechanical bottleneck analysis engine (CLI + MCP) for C++/CUDA/PTX/Nsight and Python.
+
 ## License
 
 This project is licensed under the [MIT License](./LICENSE).

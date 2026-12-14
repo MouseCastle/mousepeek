@@ -5,7 +5,7 @@ Goal: shorten **"understand entire codebase -> locate edit area -> edit"** into 
 
 ## 1. Four-Step Procedure (and Fast-Paths)
 
-- **Small-task fast-path**: When the target file path and symbol are already given for a single-file edit (especially <= 80 lines), skip the 3 steps and jump straight to `peek <file::symbol>` or a line-range read.
+- **Known-path fast-path**: When target file paths are already known (even without a prior `find start`), call `skeleton`, `peek <file::symbol>`, or `body` directly (`base` session auto-initializes lazily; files `<= 80` lines auto-inline). For single-file edits, jump straight to `peek <file::symbol>` or a line-range read.
 - **2-step shortcut for clear symbols**: If core symbol names are clear right after Step 1 (`start`), skip Step 2 (`skeleton`) and run `peek <symbol...>` (body + 1-hop calls/imports + uncertainty count) to lock down the scope directly.
 
 1. **Step 1 — `start` (Repo layout + keyword candidate files)**
@@ -31,7 +31,7 @@ Steps 2 (`skeleton`) and 3 (`body`) may be called additional rounds within limit
 
 - Do not escalate mode mid-search once chosen at the start.
 - Do not switch to `wide` merely because Step 1 returned many keyword hits.
-- **Scope with path and precision filters (`refs`)**: On large repos, narrow with `--path <dir|file>`, `--code-only` (AST comment/string exclusion), and `--no-tests`. For high-frequency symbols or signatures, narrow in one call with `--and` or `-E`/`--regex` plus `--exclude`.
+- **Scope with structural & precision filters (`refs`)**: Use `refs --subclasses <Base>` (transitive + import/cross-file type aliases) or `refs --defs --kind <k>` for 1-shot structural audits. On large repos, narrow with `--path <dir|file>`, `--code-only` (warm `skipSpans` cache), `--no-tests`, `-c`/`-l` distribution summaries, `-C 2` context lines, and `--and` / `-E` + `--exclude`.
 - **Batch independent lookups cleanly**: Do not run 1 independent `peek`/`refs` per turn; group them into `peek <s1> <s2> ...` or parallel `refs` calls to minimize turn count (cache-read compounding). Batch `find body` in groups of 4–8 targets to avoid 8.5 KB budget slicing.
 - **Stop condition**: Once the root symbol chain, direct callers/overrides, and key tests are verified with evidence, stop digging into peripheral utilities and emit Step 4 immediately.
 

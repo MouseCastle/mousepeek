@@ -168,6 +168,11 @@ node tools/mousepeek.mjs mcp --root /path/to/repo
 2. 익명화한 최소 재현 조각을 `test/fixtures/edge-cases/`와 `test/mousepeek.test.mjs`에 추가합니다.
 3. 해당 `queries/<lang>.scm`(또는 범용 마스커)만 보완한 뒤 `npm test`로 회귀 0건을 확인합니다.
 
+## 관련 프로젝트
+
+- [`mousepad`](https://github.com/MouseCastle/mousepad) — 동일한 SSOT · 점진적 공개 · Skill/Plugin 구조를 공유하는 문서 및 다이어그램 툴셋
+- [`mousetrap`](https://github.com/MouseCastle/mousetrap) — C++/CUDA/PTX/Nsight 및 Python 대상 무의존성 기계적 병목 분석 엔진 (CLI + MCP)
+
 ## 라이선스
 
 이 프로젝트는 [MIT License](./LICENSE)를 따릅니다.

@@ -17,8 +17,8 @@ Right after finishing edits in the same task, verify in order:
 1. **Symbol-level diff (`changed`)**
    - Extract **added / edited / removed symbols** against `HEAD` (or `--base-ref`).
    - Confirm no unintended symbols were modified or broken.
-2. **Caller impact for modified symbols**
-   - For any symbol whose behavior, return value, parameters, or preconditions changed, run `refs <symbol>` (and LSP Find References if available).
+2. **Caller & hierarchy impact for modified symbols**
+   - For any symbol whose behavior, return value, parameters, or preconditions changed, run `refs <symbol>` (with `-C 2` for multiline calls/signatures), `refs --subclasses <Base>` for modified base classes/traits, and LSP Find References if available.
    - Inspect caller bodies to verify contract compatibility.
 3. **Residual references for deleted or renamed symbols**
    - Run **lexical search (`refs` / `grep`)** for every deleted or renamed symbol.
