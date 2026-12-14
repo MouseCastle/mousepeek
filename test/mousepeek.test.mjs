@@ -380,6 +380,30 @@ describe('CLI end-to-end smoke tests on edge-case fixtures', () => {
       const scopedSub = runCli(['refs', '--root', dir, '--subclasses', 'Compiler', '--path', 'backends'], env);
       assert.match(scopedSub, /backends\/pg\.py:2-3\s+\[class\]\s+PgInsertCompiler : BaseInsertCompiler\s+\(via InsertCompiler\)/);
       assert.doesNotMatch(scopedSub, /base\.py:/);
+
+      // Scoped `as` alias extraction must NOT mistake TS type casts (`expr as FakeAlias`) for import aliases,
+      // while cross-file C++ `using MyBase = Compiler;` MUST propagate to subclasses in other files.
+      fs.writeFileSync(path.join(dir, 'ts_cast.ts'), [
+        'class FakeAlias {}',
+        'export function castOnly(v: unknown) { return v as FakeAlias; }',
+        'export function misleadingCast(Compiler: any) { return Compiler as FakeAlias; }',
+        'export class UnrelatedChild extends FakeAlias {}',
+        ''
+      ].join('\n'));
+      fs.writeFileSync(path.join(dir, 'cpp_alias.hpp'), [
+        'class Compiler {};',
+        'using MyBase = Compiler;',
+        ''
+      ].join('\n'));
+      fs.writeFileSync(path.join(dir, 'cpp_sub.hpp'), [
+        '#include "cpp_alias.hpp"',
+        'class CppSubCompiler : public MyBase {};',
+        ''
+      ].join('\n'));
+
+      const crossAliasOut = runCli(['refs', '--root', dir, '--subclasses', 'Compiler'], env);
+      assert.match(crossAliasOut, /cpp_sub\.hpp:2\s+\[class\]\s+CppSubCompiler : MyBase\s+\(via MyBase\)/);
+      assert.doesNotMatch(crossAliasOut, /UnrelatedChild/, 'TS `as` type cast must not produce a fake import alias');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -493,6 +517,39 @@ describe('P2: Persistent stdio MCP server mode', () => {
     assert.match(rawOut, /py_oneline_span\.py:2\s+\[product\]/);
   });
 
+  it('accepts Content-Length framed messages when Content-Type header precedes Content-Length', async () => {
+    const mcpBin = path.join(REPO_ROOT, 'tools', 'mcp-server.mjs');
+    const child = spawn(process.execPath, [mcpBin, '--root', FIX_DIR], {
+      env: { ...process.env, MOUSEPEEK_STATE_DIR: tmpMcpState },
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    const frameWithContentTypeFirst = (obj) => {
+      const s = JSON.stringify(obj);
+      return `Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(s, 'utf8')}\r\n\r\n${s}`;
+    };
+
+    const rawOut = await new Promise((resolve, reject) => {
+      let out = '';
+      let err = '';
+      child.stdout.on('data', d => { out += d.toString('utf8'); });
+      child.stderr.on('data', d => { err += d.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', code => {
+        if (code !== 0) reject(new Error(`MCP exited ${code}: ${err}`));
+        else resolve(out);
+      });
+      child.stdin.write(
+        frameWithContentTypeFirst({ jsonrpc: '2.0', id: 20, method: 'initialize', params: {} }) +
+        frameWithContentTypeFirst({ jsonrpc: '2.0', id: 21, method: 'ping' })
+      );
+      child.stdin.end();
+    });
+
+    assert.match(rawOut, /Content-Length:\s*\d+/i);
+    assert.match(rawOut, /"id":20.*"name":"mousepeek"/);
+    assert.match(rawOut, /"id":21.*"result":\{\}/);
+  });
+
   it('keeps AST cache warm in memory across calls and immediately reflects file edits on disk', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-mcp-live-'));
     const prevEnv = process.env.MOUSEPEEK_STATE_DIR;
@@ -510,6 +567,12 @@ describe('P2: Persistent stdio MCP server mode', () => {
       fs.writeFileSync(f, 'def alpha():\n    return 1\n\ndef beta_added(x):\n    return x + 1\n');
       const r2 = await callMcpTool('mousepeek_skeleton', { files: ['sample.py'], noInline: true, session: 'edit-check' }, { defaultRoot: dir, cacheByRoot });
       assert.match(r2, /\bbeta_added\b/);
+
+      // MCP body calls must not trip CLI's 3/5-round refusal when an agent batches >5 parallel calls
+      for (let i = 0; i < 6; i++) {
+        const rb = await callMcpTool('mousepeek_body', { targets: ['sample.py::alpha'], session: 'edit-check' }, { defaultRoot: dir, cacheByRoot });
+        assert.match(rb, /return 1/);
+      }
     } finally {
       if (prevEnv === undefined) delete process.env.MOUSEPEEK_STATE_DIR;
       else process.env.MOUSEPEEK_STATE_DIR = prevEnv;

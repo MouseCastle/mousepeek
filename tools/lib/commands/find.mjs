@@ -150,9 +150,19 @@ export function cmdFindStart(root, cfg, words, modeOverride, session = 'default'
   }
 }
 
-export async function cmdFindSkeleton(root, files, { noInline = false, session = 'default', defaultMode = 'base', sharedCache = null } = {}) {
-  const refused = consumeStep(root, 'skeleton', files, session, defaultMode);
-  if (refused) die(refused);
+export async function cmdFindSkeleton(
+  root,
+  files,
+  { noInline = false, session = 'default', defaultMode = 'base', sharedCache = null, enforceRoundLimit = true } = {}
+) {
+  if (enforceRoundLimit) {
+    const refused = consumeStep(root, 'skeleton', files, session, defaultMode);
+    if (refused) die(refused);
+  } else if (!files.length) {
+    die('No targets passed to skeleton.');
+  } else if (files.length > 20) {
+    die(`skeleton accepts at most 20 items per call, got ${files.length}. Narrow candidates and retry.`);
+  }
 
   const cache = sharedCache || new LazyAstCache(root);
   let remainingBudget = OUTPUT_MAX_CHARS;
@@ -199,9 +209,20 @@ export async function cmdFindSkeleton(root, files, { noInline = false, session =
   cache.flush();
 }
 
-export async function cmdFindBody(root, cfg, targets, { session = 'default', sharedCache = null } = {}) {
-  const refused = consumeStep(root, 'body', targets, session, cfg?.find?.mode || 'base');
-  if (refused) die(refused);
+export async function cmdFindBody(
+  root,
+  cfg,
+  targets,
+  { session = 'default', sharedCache = null, enforceRoundLimit = true } = {}
+) {
+  if (enforceRoundLimit) {
+    const refused = consumeStep(root, 'body', targets, session, cfg?.find?.mode || 'base');
+    if (refused) die(refused);
+  } else if (!targets.length) {
+    die('No targets passed to body.');
+  } else if (targets.length > 30) {
+    die(`body accepts at most 30 items per call, got ${targets.length}. Narrow candidates and retry.`);
+  }
 
   let allFiles = null;
   const ensureFiles = () => {

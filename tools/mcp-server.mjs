@@ -25,7 +25,7 @@ const SERVER_VERSION = '0.3.0';
 export const MCP_TOOLS = [
   {
     name: 'mousepeek_start',
-    description: 'Bounded repo overview (auto-compressed tree) + keyword candidate hits. Resets session step budget (base or wide mode).',
+    description: 'Bounded repo overview (auto-compressed tree) + keyword candidate hits. Use only when repo layout is unfamiliar; skip when file paths or symbols are already known.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -38,7 +38,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'mousepeek_skeleton',
-    description: 'Extract declarations with inheritance (Tree-sitter AST), Markdown headings, or Protobuf outlines for up to 10 files (<=80-line files auto-inlined). Auto-initializes a base session if needed.',
+    description: 'Extract declarations with inheritance (Tree-sitter AST), Markdown headings, or Protobuf outlines for up to 20 files (<=80-line files auto-inlined). No prior mousepeek_start required.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -67,7 +67,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'mousepeek_body',
-    description: 'Read bounded symbol bodies, Markdown sections (`file#Heading`), or line ranges (`file:start-end`). Auto-initializes a base session if needed.',
+    description: 'Read bounded symbol bodies, Markdown sections (`file#Heading`), or line ranges (`file:start-end`). Batch related targets into one `targets` array when convenient (8.5KB char budget per call; no prior mousepeek_start or round-cap needed).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -80,7 +80,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'mousepeek_refs',
-    description: 'Fast rg/git-grep + AST-enriched search across all text files. Supports regex, AND, code-only comment/string stripping, context lines (-C/-A/-B), file/count summaries (-l/-c), and AST structural queries (defsOnly, subclasses with transitive + alias resolution, kinds).',
+    description: 'Fast rg/git-grep + AST-enriched search across all text files. Defaults to whole-word matching (set substring:true for partial symbol names like Compiler -> SQLInsertCompiler). Supports regex, AND, code-only comment/string stripping, context lines (-C/-A/-B), file/count summaries (-l/-c), and AST structural queries (defsOnly, subclasses with transitive + alias resolution, kinds).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -177,7 +177,8 @@ export async function callMcpTool(name, rawArgs = {}, { defaultRoot = process.cw
         noInline: Boolean(args.noInline),
         session: args.session || 'default',
         defaultMode: cfg.find.mode,
-        sharedCache
+        sharedCache,
+        enforceRoundLimit: false
       });
     } else if (name === 'mousepeek_peek') {
       const targets = toStringArray(args.targets);
@@ -193,7 +194,8 @@ export async function callMcpTool(name, rawArgs = {}, { defaultRoot = process.cw
       if (!targets.length) throw new MousepeekCliError('Pass at least one target in `targets`.');
       await cmdFindBody(root, cfg, targets, {
         session: args.session || 'default',
-        sharedCache
+        sharedCache,
+        enforceRoundLimit: false
       });
     } else if (name === 'mousepeek_refs') {
       const words = toStringArray(args.words);
@@ -318,41 +320,49 @@ export function startMcpServer({ defaultRoot = process.cwd() } = {}) {
 
   function drainBuffer() {
     while (buffer.length > 0) {
-      // Skip leading blank CR/LF between messages
+      // Skip leading UTF-8 BOM and blank CR/LF/whitespace between messages
       let start = 0;
-      while (start < buffer.length && (buffer[start] === 0x0d || buffer[start] === 0x0a)) start++;
+      if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+        start = 3;
+      }
+      while (
+        start < buffer.length &&
+        (buffer[start] === 0x0d || buffer[start] === 0x0a || buffer[start] === 0x20 || buffer[start] === 0x09)
+      ) start++;
       if (start > 0) buffer = buffer.subarray(start);
       if (buffer.length === 0) return;
 
-      const head = buffer.subarray(0, Math.min(buffer.length, 32)).toString('ascii');
-      if (/^Content-Length:/i.test(head)) {
-        useContentLength = true;
-        const sepIdx = buffer.indexOf('\r\n\r\n');
-        const altSepIdx = sepIdx === -1 ? buffer.indexOf('\n\n') : -1;
-        const headerEnd = sepIdx !== -1 ? sepIdx : altSepIdx;
-        const sepLen = sepIdx !== -1 ? 4 : 2;
-        if (headerEnd === -1) return;
-
-        const headerStr = buffer.subarray(0, headerEnd).toString('ascii');
-        const m = headerStr.match(/Content-Length:\s*(\d+)/i);
-        if (!m) {
-          buffer = buffer.subarray(headerEnd + sepLen);
-          continue;
-        }
-        const len = Number(m[1]);
-        const totalNeeded = headerEnd + sepLen + len;
-        if (buffer.length < totalNeeded) return;
-
-        const body = buffer.subarray(headerEnd + sepLen, totalNeeded).toString('utf8');
-        buffer = buffer.subarray(totalNeeded);
-        enqueue(body);
-      } else {
+      const firstByte = buffer[0];
+      if (firstByte === 0x7b /* '{' */ || firstByte === 0x5b /* '[' */) {
         const nlIdx = buffer.indexOf(0x0a);
         if (nlIdx === -1) return;
         const line = buffer.subarray(0, nlIdx).toString('utf8').trim();
         buffer = buffer.subarray(nlIdx + 1);
         if (line) enqueue(line);
+        continue;
       }
+
+      // Header-framed LSP/MCP transport (accepts headers in any order, e.g. Content-Type before Content-Length)
+      const sepIdx = buffer.indexOf('\r\n\r\n');
+      const altSepIdx = sepIdx === -1 ? buffer.indexOf('\n\n') : -1;
+      const headerEnd = sepIdx !== -1 ? sepIdx : altSepIdx;
+      const sepLen = sepIdx !== -1 ? 4 : 2;
+      if (headerEnd === -1) return;
+
+      const headerStr = buffer.subarray(0, headerEnd).toString('ascii');
+      const m = headerStr.match(/(?:^|\r?\n)Content-Length:\s*(\d+)/i);
+      if (!m) {
+        buffer = buffer.subarray(headerEnd + sepLen);
+        continue;
+      }
+      useContentLength = true;
+      const len = Number(m[1]);
+      const totalNeeded = headerEnd + sepLen + len;
+      if (buffer.length < totalNeeded) return;
+
+      const body = buffer.subarray(headerEnd + sepLen, totalNeeded).toString('utf8');
+      buffer = buffer.subarray(totalNeeded);
+      enqueue(body);
     }
   }
 

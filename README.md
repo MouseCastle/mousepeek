@@ -129,35 +129,35 @@ Raw `tree-sitter-cpp` often collapses on declaration attribute macros (`CV_EXPOR
 | `imgproc.hpp` | 4,710 | 228 | 4 | **-98.2%** | 8 -> 8 (239 symbols) |
 | `dnn.hpp` | 2,164 | 341 | 46 | **-86.5%** | 18 -> 20 |
 
-### 3. End-to-End Agent Comparison vs Strong `rg` Baseline (CLI Mode)
+### 3. End-to-End Agent Comparison vs Strong `rg` Baseline (CLI & MCP)
 
-Both arms used the same `flash` model, identical pre-change analysis prompts, and cold caches. The baseline used `rg 14.1.1` with explicit instructions to use targeted line-range reads; `mousepeek` runs were measured in **CLI mode** (including Turn-1 rule-loading tokens and per-call shell/Node startup, without persistent MCP). Every run listed below achieved 100% recall with 0 false positives.
+Both arms used the same `flash` model, identical pre-change analysis prompts, and cold caches. The baseline used `rg 14.1.1` with explicit instructions to use targeted line-range reads. `CLI` runs included Turn-1 rule-loading tokens and per-call shell/Node startup; `MCP` runs used the persistent `mousepeek mcp` server directly (0 workspace `read_file` bypasses; includes 1 host Turn-1 lazy MCP schema read of 5 JSON files). Every run listed below achieved 100% recall with 0 false positives.
 
 | Scenario (Repo / Scope) | Arm | Turns | Tool Calls | Peak Context | Total Tokens | Wall Time |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | **Blind discovery** (`django`, `QuerySet.iterator()` streaming & backend audit, 3,889 files) | Strong `rg` | 19 | 48 | 62.3k | 674.7k | 114s |
-| | `mousepeek` | **11 (-42.1%)** | **23 (-52.1%)** | **56.8k (-8.9%)** | **378.7k (-43.9%)** | **111s (-2.6%)** |
+| | `mousepeek` CLI | **11 (-42.1%)** | **23 (-52.1%)** | **56.8k (-8.9%)** | **378.7k (-43.9%)** | **111s (-2.6%)** |
 | **Cross-module & macro discovery** (`opencv`, `cv::Algorithm` 10-module audit, 1,933 files) | Strong `rg` | 12 | 37 | 56.5k | 449.4k | **105s** |
-| | `mousepeek` | **9 (-25.0%)** | **24 (-35.1%)** | **51.6k (-8.7%)** | **303.3k (-32.5%)** | 107s (+1.9%) |
-| **Known-path audit** (`django`, `SQLCompiler` subclasses, 3,889 files) | Strong `rg` | 8 | **28** | **51.2k** | **246.0k** | **59s** |
+| | `mousepeek` CLI | **9 (-25.0%)** | **24 (-35.1%)** | **51.6k (-8.7%)** | **303.3k (-32.5%)** | 107s (+1.9%) |
+| **Known-path audit** (`django`, `SQLCompiler` subclasses, 3,889 files) | Strong `rg` | **8** | **28** | 51.2k | 246.0k | **59s** |
 | | `mousepeek` v0.3 CLI | **8 (0.0%)** | 31 (+10.7%) | 56.3k (+9.8%) | 265.0k (+7.7%) | 124s* |
+| | **`mousepeek` v0.3 MCP** | 9** (+12.5%) | 29** (+3.6%) | **38.5k (-24.8%)** | **212.1k (-13.8%)** | 60s (+1.7%) |
 | **Small workspace trait audit** (`ripgrep`, `Matcher` / `Sink` crates, 149 files) | Strong `rg` | 16 | **26** | **70.9k** | 688.1k | **89s** |
 | | `mousepeek` v0.3 CLI | **11 (-31.3%)** | 44 (+69.2%) | 79.5k (+12.1%) | **472.2k (-31.4%)** | 143s* |
-| **Known-path pipeline** (`vite`, `PluginContainer` + `ModuleGraph`, 2,236 files) | Strong `rg` | 14 | **32** | 73.2k | 598.7k | **81s** |
-| | `mousepeek` v0.2 / v0.3 CLI | **12–13 (-7 to -14%)** | 42–44 (+31 to +38%) | 71.7–88.2k | 472.5–637.7k** | 114–148s* |
+| **Known-path pipeline** (`vite`, `PluginContainer` + `ModuleGraph`, 2,236 files) | Strong `rg` | 14 | 32 | 73.2k | 598.7k | 81s |
+| | `mousepeek` v0.2 / v0.3 CLI | 12–13 (-7 to -14%) | 42–44 (+31 to +38%) | 71.7–88.2k | 472.5–637.7k*** | 114–148s* |
+| | **`mousepeek` v0.3 MCP** | **11 (-21.4%)** | **28** (-12.5%) | **63.3k (-13.5%)** | **380.7k (-36.4%)** | **64s (-21.0%)** |
 
-*\*v0.3 CLI runs executed 3 subagents concurrently (contending on disk/CPU) and paid per-call shell+Node cold start; `mousepeek mcp` removes per-call startup and rule-loading tokens. \*\*Single-run variance in `vite` v0.3 reflected a 9.4k-token final report vs 3k in v0.2.*
+*\*v0.3 CLI runs executed 3 subagents concurrently (contending on disk/CPU) and paid per-call shell+Node cold start. \*\*MCP counts include 1 Turn-1 lazy schema-load turn (5 schema reads, ~2s) in the host; work calls were 23 (`django`) and 22 (`vite`). \*\*\*Single-run variance in `vite` v0.3 CLI reflected a 9.4k-token final report vs 3k in v0.2.*
 
 **Takeaway — Practical Usage Guide:**
 
 | Environment / Task | Recommended Setup | Why |
 | :--- | :--- | :--- |
-| **MCP-capable host** (Claude Code, Antigravity, Cursor) | **`mousepeek mcp`** as default navigator | Keeps WASM grammars + AST cache hot in memory (**5–17ms** warm 3-file `skeleton`), skips Turn-1 rule-doc loading, and covers all non-binary text files via `rg` Stage-1.* |
+| **MCP-capable host** (Claude Code, Antigravity, Cursor) | **`mousepeek mcp`** as default navigator | Keeps WASM grammars + AST cache hot in memory (**5–17ms** warm 3-file `skeleton`), skips rule-doc loading, and in live E2E beats `rg` on `vite` across all 5 metrics (`-21%` turns, `-36%` tokens, `-21%` wall time) and on `django` in tokens (`-14%`) and peak context (`-25%`) at matching wall time (`60s` vs `59s`). |
 | **CLI-only agent** (large repos, blind discovery, C++ macros, `--subclasses`, `changed`) | **Skill/Plugin + `mousepeek` CLI** | Strong turn/token reduction (`-25%` to `-42%` turns, `-31%` to `-44%` tokens) and 100% recall on multi-hop/alias inheritance (`django` `SQLCompiler` 7/7 vs `rg` 4/7). |
 | **Known 1–2 file literal lookup** (`< 10` turns, CLI-only) | **Plain `rg` + line-range read** | Avoids CLI per-call shell/Node startup and Turn-1 rule-loading overhead when structural compression is not needed. |
 | **Compiler-grade types, templates, or overload resolution** | **Pair with LSP** (`clangd`, `pyright`, `rust-analyzer`, `tsserver`) | `mousepeek` is a syntax/AST navigator without a compiler or preprocessor; pair it with LSP or builds when semantic type proof is required. |
-
-*\*Note: MCP's 5–17ms warm latency is verified by deterministic benchmarks and stdio unit tests; full live MCP-host E2E turn/token runs have not yet been measured separately from CLI mode.*
 
 ## Components
 

@@ -79,21 +79,80 @@ function normalizeBaseToken(raw) {
   return { full: stripped, tail };
 }
 
-function extractImportAliases(text) {
-  const aliases = new Map();
-  if (!text) return aliases;
-  // Python / JS / TS / Rust import alias: `Foo as Bar` (inside import/use blocks or single line)
+function collectAsAliases(block, targetMap, alsoMap = null) {
   const asRe = /\b([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)\b/g;
   let m;
-  while ((m = asRe.exec(text)) !== null) {
-    if (m[1] !== m[2]) aliases.set(m[2], m[1]);
+  while ((m = asRe.exec(block)) !== null) {
+    if (m[1] !== m[2]) {
+      targetMap.set(m[2], m[1]);
+      if (alsoMap) alsoMap.set(m[2], m[1]);
+    }
   }
-  // C++ type alias: `using Alias = Target;`
-  const usingRe = /\busing\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_][\w:<>]*)\s*;/g;
+}
+
+function extractImportAliases(text) {
+  const local = new Map();
+  const exportable = new Map();
+  if (!text) return { local, exportable };
+
+  // 1. Scoped `as` aliases ONLY inside import / from / export / use statements
+  //    (avoids false positives on TS/Rust casts like `expr as TargetType` or Python `with/except ... as`).
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith('*')) continue;
+
+    const isImport = /^(?:import|from)\b/.test(trimmed);
+    const isExport = /^export\s+(?:type\s+)?(?:\*|\{)/.test(trimmed);
+    const useMatch = trimmed.match(/^(pub(?:\([^)]*\))?\s+)?use\b/);
+    if (!isImport && !isExport && !useMatch) continue;
+
+    let block = trimmed;
+    let paren = (trimmed.match(/\(/g) || []).length - (trimmed.match(/\)/g) || []).length;
+    let brace = (trimmed.match(/\{/g) || []).length - (trimmed.match(/\}/g) || []).length;
+    let needsMore = paren > 0 || brace > 0 || trimmed.endsWith('\\') || (Boolean(useMatch) && !trimmed.includes(';'));
+
+    let steps = 0;
+    while (needsMore && i + 1 < lines.length && steps < 40) {
+      i++;
+      steps++;
+      const next = lines[i].trim();
+      block += ' ' + next;
+      paren += (next.match(/\(/g) || []).length - (next.match(/\)/g) || []).length;
+      brace += (next.match(/\{/g) || []).length - (next.match(/\}/g) || []).length;
+      needsMore = paren > 0 || brace > 0 || next.endsWith('\\') || (Boolean(useMatch) && !next.includes(';'));
+    }
+
+    const isPublicReexport = isExport || Boolean(useMatch && useMatch[1]);
+    collectAsAliases(block, local, isPublicReexport ? exportable : null);
+  }
+
+  // 2. Explicit type aliases: C++ `using Alias = Target;`, C/C++ `typedef Target Alias;`,
+  //    and TS/Rust `(export|pub)? type Alias = Target;`.
+  const usingRe = /^\s*using\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_][\w:<>]*)\s*;/gm;
+  let m;
   while ((m = usingRe.exec(text)) !== null) {
-    aliases.set(m[1], m[2]);
+    if (m[1] !== m[2]) {
+      local.set(m[1], m[2]);
+      exportable.set(m[1], m[2]);
+    }
   }
-  return aliases;
+  const typedefRe = /^\s*typedef\s+([A-Za-z_][\w:<>]*)\s+([A-Za-z_]\w*)\s*;/gm;
+  while ((m = typedefRe.exec(text)) !== null) {
+    if (m[1] !== m[2]) {
+      local.set(m[2], m[1]);
+      exportable.set(m[2], m[1]);
+    }
+  }
+  const typeRe = /^\s*(export\s+|pub(?:\([^)]*\))?\s+)?type\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_][\w.:<>]*)\s*;/gm;
+  while ((m = typeRe.exec(text)) !== null) {
+    if (m[2] !== m[3]) {
+      local.set(m[2], m[3]);
+      if (m[1]) exportable.set(m[2], m[3]);
+    }
+  }
+
+  return { local, exportable };
 }
 
 function baseMatchesName(rawBase, targetName, ignoreCase, aliasMap = null) {
@@ -266,7 +325,8 @@ export async function cmdStructuralRefs(root, cfg, words, opts) {
       const checkTargets = [...frontier.entries()];
       for (const [rel, syms] of parsedByFile.entries()) {
         const cls = classifyFile(rel, testGlobs);
-        const aliasMap = aliasesByFile.get(rel);
+        const aliasInfo = aliasesByFile.get(rel);
+        const aliasMap = aliasInfo ? aliasInfo.local : null;
         for (const sym of syms) {
           if (!Array.isArray(sym.bases) || !sym.bases.length) continue;
           let matchedParent = null;
@@ -282,7 +342,7 @@ export async function cmdStructuralRefs(root, cfg, words, opts) {
 
           const key = `${rel}:${sym.line}:${sym.qualname}`;
           const depth = parentInfo.depth + 1;
-          const via = parentInfo.depth > 0 ? matchedParent : null;
+          const via = parentInfo.via || (parentInfo.depth > 0 ? matchedParent : null);
           if (!foundKeys.has(key)) {
             foundKeys.add(key);
             const passesKind = !kindSet.size || kindSet.has(sym.kind);
@@ -299,7 +359,26 @@ export async function cmdStructuralRefs(root, cfg, words, opts) {
             !expandedNames.has(sym.name) &&
             !nextFrontier.has(sym.name)
           ) {
-            nextFrontier.set(sym.name, { depth, via: matchedParent });
+            nextFrontier.set(sym.name, { depth, via: null });
+          }
+        }
+        // Propagate cross-file exportable type aliases (e.g., C++ `using MyBase = Target;`,
+        // `typedef`, TS `export type` / `export { ... as ... }`, Rust `pub use` / `pub type`).
+        if (aliasInfo && aliasInfo.exportable.size) {
+          for (const [aliasName, targetRaw] of aliasInfo.exportable.entries()) {
+            if (
+              !aliasName ||
+              aliasName.length < 3 ||
+              GENERIC_EXPANSION_BLOCK.has(aliasName) ||
+              expandedNames.has(aliasName) ||
+              nextFrontier.has(aliasName)
+            ) continue;
+            for (const [tName, tInfo] of checkTargets) {
+              if (baseMatchesName(targetRaw, tName, ignoreCase, aliasMap)) {
+                nextFrontier.set(aliasName, { depth: tInfo.depth, via: aliasName });
+                break;
+              }
+            }
           }
         }
       }
