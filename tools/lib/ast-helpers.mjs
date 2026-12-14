@@ -215,14 +215,23 @@ export function normalizeImportText(node, langKey) {
 }
 
 export function maskSkipSpans(rawLines, skipSpans) {
-  if (!skipSpans.length) return rawLines;
+  if (!skipSpans || !skipSpans.length) return rawLines;
   const chars = rawLines.map(l => l.split(''));
-  for (const [sr, sc, er, ec] of skipSpans) {
+  const applySpan = (sr, sc, er, ec) => {
     for (let r = sr; r <= er && r < chars.length; r++) {
       const row = chars[r];
       const from = r === sr ? Math.max(0, sc) : 0;
       const to = r === er ? Math.min(row.length, ec) : row.length;
       for (let c = from; c < to; c++) row[c] = ' ';
+    }
+  };
+  if (typeof skipSpans[0] === 'number') {
+    for (let i = 0; i + 3 < skipSpans.length; i += 4) {
+      applySpan(skipSpans[i], skipSpans[i + 1], skipSpans[i + 2], skipSpans[i + 3]);
+    }
+  } else {
+    for (const [sr, sc, er, ec] of skipSpans) {
+      applySpan(sr, sc, er, ec);
     }
   }
   return chars.map(a => a.join(''));

@@ -29,7 +29,7 @@ export const CLASS_OUTLINE_THRESHOLD = 60;
 export const CLASS_OUTLINE_HEAD_LINES = 24;
 export const CLASS_OUTLINE_MAX_MEMBERS = 30;
 
-export const GENERATED_FILE_RE = /(?:^|\/)(?:.*\.(?:pb|generated|gen|g|min)\.[^/]+|.*(?:_generated|_pb2)\.[^/]+)$/i;
+export const GENERATED_FILE_RE = /(?:^|\/)(?:.*\.(?:pb|generated|gen|g|min)\.[^/]+|.*(?:_generated|_pb2)\.[^/]+|(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|composer\.lock|uv\.lock))$/i;
 
 export const DEFAULT_EXCLUDE_DIRS = new Set([
   '.git', '.hg', '.svn', '.vs', '.idea', '.vscode', '.mousepeek',
@@ -73,6 +73,21 @@ export const TEXT_EXTENSIONS = new Set([
   '.toml', '.yaml', '.yml', '.json', '.sql', '.graphql'
 ]);
 
+export const DOC_EXTENSIONS = new Set([
+  '.md', '.markdown', '.mdx', '.txt', '.rst', '.adoc', '.org'
+]);
+
+export const BINARY_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.tif', '.tiff', '.avif', '.heic', '.psd', '.ai',
+  '.pdf', '.zip', '.tar', '.gz', '.bz2', '.xz', '.7z', '.rar', '.zst', '.lz4',
+  '.wasm', '.exe', '.dll', '.so', '.dylib', '.a', '.lib', '.o', '.obj', '.pdb', '.node',
+  '.class', '.jar', '.war', '.pyc', '.pyo', '.beam', '.rlib', '.rmeta',
+  '.ttf', '.otf', '.woff', '.woff2', '.eot',
+  '.mp3', '.mp4', '.wav', '.ogg', '.avi', '.mov', '.mkv', '.flac', '.webm',
+  '.bin', '.dat', '.db', '.sqlite', '.sqlite3', '.npy', '.npz', '.pt', '.pth', '.onnx', '.gguf', '.safetensors', '.parquet',
+  '.dmg', '.iso', '.apk', '.ipa', '.icns', '.cur'
+]);
+
 export const SPECIAL_FILENAMES = new Set(['CMakeLists.txt', 'Makefile', 'Dockerfile']);
 
 export const EXT_TO_LANG = new Map([
@@ -96,6 +111,16 @@ export const MD_EXTS = new Set(['.md', '.markdown', '.mdx']);
 export function isCodeFile(relPath) {
   const ext = path.posix.extname(relPath).toLowerCase();
   return CODE_EXTENSIONS.has(ext);
+}
+
+export function isDocFile(relPath) {
+  const ext = path.posix.extname(relPath).toLowerCase();
+  return DOC_EXTENSIONS.has(ext);
+}
+
+export function isLikelyBinaryFile(relPath) {
+  const ext = path.posix.extname(relPath).toLowerCase();
+  return BINARY_EXTENSIONS.has(ext);
 }
 
 export function isSupportedFile(relPath) {

@@ -1,12 +1,14 @@
 import fs from 'fs';
 import path from 'path';
-import { OUTPUT_MAX_CHARS, isCodeFile } from '../constants.mjs';
+import { OUTPUT_MAX_CHARS, isCodeFile, isLikelyBinaryFile } from '../constants.mjs';
 import {
   classifyFile,
   collectFiles,
   escapeRegExp,
-  gitGrepMatchingFiles,
+  isExcludedPath,
+  matchGlobs,
   normalizeRelPath,
+  prefilterMatchingFiles,
   readText
 } from '../config-fs.mjs';
 import { LazyAstCache } from '../cache-state.mjs';
@@ -79,52 +81,78 @@ export async function cmdRefs(root, cfg, rawArgs, {
   const uniqueWords = [...new Set(words)].slice(0, 12);
   const matchLine = buildRefsMatcher(uniqueWords, { substring, ignoreCase, regex, andMode });
   const testGlobs = cfg.classify.test;
-  let every = collectFiles(root, cfg);
+  const excludeGlobs = cfg.classify.exclude;
 
   if (effectivePaths.length) {
-    every = every.filter(rel =>
-      effectivePaths.some(p => rel === p || rel.startsWith(`${p}/`))
-    );
-    if (!every.length) {
+    const anyExists = effectivePaths.some(p => fs.existsSync(path.join(root, p)));
+    if (!anyExists) {
       const sep = andMode ? ' & ' : ' | ';
       console.log(`# refs '${uniqueWords.join(sep)}' [path: ${effectivePaths.join(', ')}]: no files matched the specified path.`);
       return;
     }
   }
-  if (effectiveExcludes.length) {
-    every = every.filter(rel => {
+
+  const filterCandidateRel = (rel) => {
+    if (!rel || isExcludedPath(rel) || isLikelyBinaryFile(rel)) return false;
+    if (excludeGlobs.length && matchGlobs(rel, excludeGlobs)) return false;
+    if (effectivePaths.length && !effectivePaths.some(p => rel === p || rel.startsWith(`${p}/`))) return false;
+    if (effectiveExcludes.length) {
       const low = rel.toLowerCase();
-      return !effectiveExcludes.some(ex => low.includes(ex));
-    });
+      if (effectiveExcludes.some(ex => low.includes(ex))) return false;
+    }
+    return true;
+  };
+
+  let prefiltered = false;
+  let fastSubFiles = null;
+  let skippedSubHint = false;
+  let candidateFiles = null;
+
+  const tPrefilter = Date.now();
+  const fastHits = prefilterMatchingFiles(root, uniqueWords, {
+    wordBoundary: !substring,
+    ignoreCase,
+    andMode,
+    regex,
+    paths: effectivePaths
+  });
+  const prefilterMs = Date.now() - tPrefilter;
+  if (fastHits !== null) {
+    prefiltered = true;
+    candidateFiles = [...fastHits].filter(filterCandidateRel).sort();
+    if (!candidateFiles.length && !substring && !regex && !andMode) {
+      if (effectivePaths.length > 0 || prefilterMs <= 350) {
+        const subHitSet = prefilterMatchingFiles(root, uniqueWords, {
+          wordBoundary: false,
+          ignoreCase: true,
+          andMode: false,
+          regex: false,
+          paths: effectivePaths
+        });
+        if (subHitSet !== null && subHitSet.size > 0) {
+          fastSubFiles = [...subHitSet].filter(filterCandidateRel).sort();
+        }
+      } else {
+        skippedSubHint = true;
+      }
+    }
+  } else {
+    candidateFiles = collectFiles(root, cfg, { allText: true }).filter(filterCandidateRel);
+    if (effectivePaths.length && !candidateFiles.length) {
+      const sep = andMode ? ' & ' : ' | ';
+      console.log(`# refs '${uniqueWords.join(sep)}' [path: ${effectivePaths.join(', ')}]: no files matched the specified path.`);
+      return;
+    }
   }
 
   const buckets = { product: [], test: [], generated: [], doc: [] };
-  for (const rel of every) {
+  for (const rel of candidateFiles) {
     const cls = classifyFile(rel, testGlobs);
     if (cls === 'doc' && codeOnly) continue;
     if (cls === 'test' && noTests) continue;
     buckets[cls].push(rel);
   }
-  let ordered = [...buckets.product, ...buckets.test, ...buckets.generated, ...buckets.doc];
-
-  let prefilteredByGit = false;
-  if (!regex && ordered.length > 40) {
-    const gitHits = gitGrepMatchingFiles(root, uniqueWords, {
-      wordBoundary: !substring,
-      ignoreCase,
-      andMode,
-      paths: effectivePaths
-    });
-    if (gitHits !== null) {
-      if (gitHits.size > 0) {
-        ordered = ordered.filter(rel => gitHits.has(rel));
-        prefilteredByGit = true;
-      } else if (substring || andMode) {
-        ordered = [];
-        prefilteredByGit = true;
-      }
-    }
-  }
+  const ordered = [...buckets.product, ...buckets.test, ...buckets.generated, ...buckets.doc];
 
   const cache = new LazyAstCache(root);
   let totalHits = 0;
@@ -153,7 +181,7 @@ export async function cmdRefs(root, cfg, rawArgs, {
     }
 
     if (!rawHits.length) {
-      if (!prefilteredByGit && totalHits === 0 && !substring && !regex && !andMode && wordsLower.length) {
+      if (!prefiltered && totalHits === 0 && !substring && !regex && !andMode && wordsLower.length) {
         const lowerText = text.toLowerCase();
         if (wordsLower.some(w => lowerText.includes(w))) {
           let count = 0;
@@ -244,9 +272,13 @@ export async function cmdRefs(root, cfg, rawArgs, {
       console.log(`# top matching file: ${topFile[0]} (${topFile[1]} lines) -> exclude with --exclude ${path.posix.basename(topFile[0])}`);
     }
   }
-  if (totalHits === 0 && !substring && !regex && !andMode && subHits > 0) {
-    const sample = subFiles.slice(0, 4).join(', ');
-    const more = subFiles.length > 4 ? ` +${subFiles.length - 4}` : '';
-    console.log(`# hint: ${subHits} partial matches in ${subFiles.length} files -> retry with --substring (e.g. ${sample}${more})`);
+  if (totalHits === 0 && !substring && !regex && !andMode && (subHits > 0 || (fastSubFiles && fastSubFiles.length > 0))) {
+    const filesForHint = fastSubFiles && fastSubFiles.length > 0 ? fastSubFiles : subFiles;
+    const sample = filesForHint.slice(0, 4).join(', ');
+    const more = filesForHint.length > 4 ? ` +${filesForHint.length - 4}` : '';
+    const countPart = subHits > 0 ? `${subHits} partial matches in ${filesForHint.length} files` : `partial matches in ${filesForHint.length} files`;
+    console.log(`# hint: ${countPart} -> retry with --substring (e.g. ${sample}${more})`);
+  } else if (totalHits === 0 && skippedSubHint) {
+    console.log('# hint: 0 exact matches -> retry with --substring or -i for partial/case-insensitive search');
   }
 }

@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import { CACHE_SCHEMA_VERSION, MODES, isCodeFile } from './constants.mjs';
 import { readText } from './config-fs.mjs';
+import { maskSkipSpans } from './ast-helpers.mjs';
 import { analyzeFile } from '../_ast.mjs';
 
 export function repoStateDir(root) {
@@ -89,35 +90,54 @@ export class LazyAstCache {
   }
 
   async get(rel, { includeCodeLines = false } = {}) {
+    const isCode = isCodeFile(rel);
     const cachedMem = this.mem.get(rel);
-    if (cachedMem && (!includeCodeLines || cachedMem.codeLines !== null || !isCodeFile(rel))) {
-      return cachedMem;
+    if (cachedMem) {
+      if (!includeCodeLines || cachedMem.codeLines !== null || !isCode) {
+        return cachedMem;
+      }
+      if (Array.isArray(cachedMem.skipSpans)) {
+        const text = readText(this.root, rel);
+        cachedMem.codeLines = text !== null ? maskSkipSpans(text.split(/\r?\n/), cachedMem.skipSpans) : null;
+        return cachedMem;
+      }
     }
 
     const sig = this._fileSig(rel);
     const prev = sig ? this.disk.files[rel] : null;
-    if (!includeCodeLines && prev && prev.sig === sig && Array.isArray(prev.symbols)) {
-      const entry = {
-        symbols: prev.symbols,
-        calls: prev.calls || [],
-        imports: prev.imports || [],
-        uncertainty: prev.uncertainty || { errors: 0, macros: 0, hasError: false },
-        codeLines: null
-      };
-      this.mem.set(rel, entry);
-      return entry;
+    if (prev && prev.sig === sig && Array.isArray(prev.symbols)) {
+      const hasSpans = Array.isArray(prev.skipSpans);
+      if (!includeCodeLines || hasSpans || !isCode) {
+        const skipSpans = hasSpans ? prev.skipSpans : [];
+        let codeLines = null;
+        if (includeCodeLines && isCode) {
+          const text = readText(this.root, rel);
+          codeLines = text !== null ? maskSkipSpans(text.split(/\r?\n/), skipSpans) : null;
+        }
+        const entry = {
+          symbols: prev.symbols,
+          calls: prev.calls || [],
+          imports: prev.imports || [],
+          uncertainty: prev.uncertainty || { errors: 0, macros: 0, hasError: false },
+          skipSpans,
+          codeLines
+        };
+        this.mem.set(rel, entry);
+        return entry;
+      }
     }
 
     const text = readText(this.root, rel);
     const res = await analyzeFile(rel, text, { includeCodeLines });
     this.mem.set(rel, res);
-    if (sig && isCodeFile(rel)) {
+    if (sig && isCode) {
       this.disk.files[rel] = {
         sig,
         symbols: res.symbols,
         calls: res.calls,
         imports: res.imports,
-        uncertainty: res.uncertainty
+        uncertainty: res.uncertainty,
+        skipSpans: res.skipSpans || []
       };
       this.dirty = true;
     }

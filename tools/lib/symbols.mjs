@@ -286,7 +286,7 @@ export async function collectTargetedAstCallers(
     const text = readText(root, rel);
     if (text === null) continue;
     const cls = classifyFile(rel, testGlobs);
-    const isCode = cls !== 'doc';
+    const hasAst = isCodeFile(rel);
     const lines = text.split(/\r?\n/);
 
     const rawHits = [];
@@ -299,7 +299,7 @@ export async function collectTargetedAstCallers(
         }
         continue;
       }
-      if (isCode ? codeRe.test(lines[i]) : wordRe.test(lines[i])) rawHits.push([lnNo, lines[i]]);
+      if (hasAst ? codeRe.test(lines[i]) : wordRe.test(lines[i])) rawHits.push([lnNo, lines[i]]);
     }
     if (!rawHits.length) continue;
 
@@ -307,7 +307,7 @@ export async function collectTargetedAstCallers(
     let hitLines = rawHits;
     let fileSyms = null;
 
-    if (isCode && astParsedFiles < astFileCap) {
+    if (hasAst && astParsedFiles < astFileCap) {
       astParsedFiles++;
       const info = await cache.get(rel, { includeCodeLines: true });
       fileSyms = info.symbols;

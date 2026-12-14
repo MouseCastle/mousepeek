@@ -10,7 +10,7 @@ import {
 } from '../constants.mjs';
 import {
   collectFiles,
-  escapeRegExp,
+  countFilesByWord,
   matchGlobs,
   normalizeRelPath,
   readText
@@ -83,7 +83,7 @@ export function cmdFindStart(root, cfg, words, modeOverride, session = 'default'
   const limit = MODES[mode];
   console.log(`# mousepeek find start | ${mode} mode (skeleton ${limit.skeleton}/${limit.skeletonRounds} rounds, body ${limit.body}/${limit.bodyRounds} rounds)\n`);
 
-  const every = collectFiles(root, cfg);
+  const every = collectFiles(root, cfg, { allText: true });
   const testGlobs = cfg.classify.test;
   const byDir = new Map();
   for (const rel of every) {
@@ -92,22 +92,9 @@ export function cmdFindStart(root, cfg, words, modeOverride, session = 'default'
     byDir.get(d).push(rel);
   }
 
-  const hits = words.map(() => new Map());
+  const hits = words.length ? countFilesByWord(root, every, words) : [];
   const matchedDirs = new Set();
   if (words.length) {
-    const patterns = words.map(w => new RegExp(escapeRegExp(w), 'i'));
-    for (const rel of every) {
-      const text = readText(root, rel);
-      if (text === null) continue;
-      const lines = text.split(/\r?\n/);
-      for (let i = 0; i < patterns.length; i++) {
-        let count = 0;
-        for (const ln of lines) {
-          if (patterns[i].test(ln)) count++;
-        }
-        if (count > 0) hits[i].set(rel, count);
-      }
-    }
     for (const counter of hits) {
       const prodTop = [...counter.entries()]
         .filter(([rel]) => !matchGlobs(rel, testGlobs))

@@ -109,21 +109,21 @@ export async function analyzeFile(relPath, text, { includeCodeLines = false } = 
   const emptyUncertainty = { errors: 0, macros: 0, hasError: false };
 
   if (text === null || text === undefined) {
-    return { symbols: [], calls: [], imports: [], uncertainty: emptyUncertainty, codeLines: null };
+    return { symbols: [], calls: [], imports: [], uncertainty: emptyUncertainty, skipSpans: [], codeLines: null };
   }
   if (MD_EXTS.has(ext)) {
-    return { symbols: extractMarkdown(text), calls: [], imports: [], uncertainty: emptyUncertainty, codeLines: null };
+    return { symbols: extractMarkdown(text), calls: [], imports: [], uncertainty: emptyUncertainty, skipSpans: [], codeLines: null };
   }
   if (ext === '.proto') {
-    return { symbols: extractProtobuf(text), calls: [], imports: [], uncertainty: emptyUncertainty, codeLines: null };
+    return { symbols: extractProtobuf(text), calls: [], imports: [], uncertainty: emptyUncertainty, skipSpans: [], codeLines: null };
   }
   if (base === 'CMakeLists.txt' || ext === '.cmake') {
-    return { symbols: extractCMake(text), calls: [], imports: [], uncertainty: emptyUncertainty, codeLines: null };
+    return { symbols: extractCMake(text), calls: [], imports: [], uncertainty: emptyUncertainty, skipSpans: [], codeLines: null };
   }
 
   const langKey = langKeyForFile(relPath);
   if (!langKey) {
-    return { symbols: [], calls: [], imports: [], uncertainty: emptyUncertainty, codeLines: null };
+    return { symbols: [], calls: [], imports: [], uncertainty: emptyUncertainty, skipSpans: [], codeLines: null };
   }
 
   const { lang, query } = await ensureLanguage(langKey);
@@ -150,9 +150,7 @@ export async function analyzeFile(relPath, text, { includeCodeLines = false } = 
       if (cname === 'uncertain.error') { errors++; continue; }
       if (cname === 'uncertain.macro_def' || cname === 'uncertain.macro_call') { macros++; continue; }
       if (cname === 'skip.comment' || cname === 'skip.string') {
-        if (includeCodeLines) {
-          skipSpans.push([n.startPosition.row, n.startPosition.column, n.endPosition.row, n.endPosition.column]);
-        }
+        skipSpans.push(n.startPosition.row, n.startPosition.column, n.endPosition.row, n.endPosition.column);
         continue;
       }
       if (cname === 'call.target') {
@@ -233,6 +231,7 @@ export async function analyzeFile(relPath, text, { includeCodeLines = false } = 
       calls,
       imports,
       uncertainty: { errors, macros, hasError: Boolean(tree.rootNode.hasError) },
+      skipSpans,
       codeLines
     };
   } finally {

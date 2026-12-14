@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { analyzeFile, disposeAst, ensureLanguage, enclosingSymbol } from '../tools/_ast.mjs';
+import { LazyAstCache } from '../tools/lib/cache-state.mjs';
 import { analyzeEvents } from '../eval/analyze-bypasses.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -240,6 +241,72 @@ describe('CLI end-to-end smoke tests on edge-case fixtures', () => {
       assert.doesNotMatch(noImp, /## Impact/);
     } finally {
       fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P0: --code-only hits disk AST cache via packed skipSpans without re-parsing', async () => {
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-p0-cache-'));
+    const prevEnv = process.env.MOUSEPEEK_STATE_DIR;
+    process.env.MOUSEPEEK_STATE_DIR = cacheDir;
+    try {
+      const c1 = new LazyAstCache(FIX_DIR);
+      const first = await c1.get('py_oneline_span.py', { includeCodeLines: true });
+      assert.ok(Array.isArray(first.skipSpans) && first.skipSpans.length >= 4);
+      assert.equal(typeof first.skipSpans[0], 'number', 'skipSpans should be flat numeric tuples');
+      c1.flush();
+
+      const c2 = new LazyAstCache(FIX_DIR);
+      const second = await c2.get('py_oneline_span.py', { includeCodeLines: true });
+      assert.equal(c2.dirty, false, 'warm --code-only read must hit disk cache without re-parsing');
+      assert.deepEqual(second.codeLines, first.codeLines);
+      assert.ok(!second.codeLines[0].includes('helper_one'), 'cached skipSpans must mask module docstring');
+      assert.ok(!second.codeLines[6].includes('helper_one'), 'cached skipSpans must mask comment');
+      assert.ok(second.codeLines[7].includes('helper_one'), 'cached skipSpans must preserve real call');
+    } finally {
+      if (prevEnv === undefined) delete process.env.MOUSEPEEK_STATE_DIR;
+      else process.env.MOUSEPEEK_STATE_DIR = prevEnv;
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P0: refs and find start cover non-whitelist text files, skip binaries, and handle -E lookahead fallback', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-p0-files-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'deploy.sh'), '#!/bin/sh\necho UNIQUE_TOKEN_P0\n');
+      fs.writeFileSync(path.join(dir, 'kernel.ptx'), '.entry my_kern() { /* UNIQUE_TOKEN_P0 */ }\n');
+      fs.writeFileSync(path.join(dir, 'App.vue'), '<template>UNIQUE_TOKEN_P0</template>\n');
+      fs.writeFileSync(path.join(dir, 'style.css'), '.banner { content: "UNIQUE_TOKEN_P0"; }\n');
+      fs.writeFileSync(path.join(dir, 'README.md'), 'Docs mention UNIQUE_TOKEN_P0\n');
+      fs.writeFileSync(path.join(dir, 'package-lock.json'), '{"name":"UNIQUE_TOKEN_P0"}\n');
+      fs.writeFileSync(path.join(dir, 'icon.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, ...Buffer.from('UNIQUE_TOKEN_P0')]));
+
+      const env = { MOUSEPEEK_STATE_DIR: tmpState };
+      const refsOut = runCli(['refs', '--root', dir, 'UNIQUE_TOKEN_P0'], env);
+      assert.match(refsOut, /deploy\.sh:2/);
+      assert.match(refsOut, /kernel\.ptx:1/);
+      assert.match(refsOut, /App\.vue:1/);
+      assert.match(refsOut, /style\.css:1/);
+      assert.match(refsOut, /package-lock\.json:1/);
+      assert.doesNotMatch(refsOut, /icon\.png/);
+      // Lockfile should appear after product files
+      assert.ok(refsOut.indexOf('deploy.sh:2') < refsOut.indexOf('package-lock.json:1'));
+
+      const codeOnlyOut = runCli(['refs', '--root', dir, '--code-only', 'UNIQUE_TOKEN_P0'], env);
+      assert.match(codeOnlyOut, /deploy\.sh:2/);
+      assert.match(codeOnlyOut, /kernel\.ptx:1/);
+      assert.doesNotMatch(codeOnlyOut, /README\.md:1/);
+
+      const startOut = runCli(['find', 'start', '--root', dir, '--session', 'p0-text', 'UNIQUE_TOKEN_P0'], env);
+      assert.match(startOut, /deploy\.sh/);
+      assert.match(startOut, /kernel\.ptx/);
+      assert.doesNotMatch(startOut, /icon\.png/);
+
+      // JS-only lookahead regex must work transparently (falling back cleanly if rg rejects it)
+      const lookaheadOut = runCli(['refs', '--root', FIX_DIR, '-E', 'helper_(?=one)'], env);
+      assert.match(lookaheadOut, /py_oneline_span\.py:3/);
+      assert.match(lookaheadOut, /py_oneline_span\.py:8/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });
