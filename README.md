@@ -43,12 +43,13 @@ npm install
   "mcpServers": {
     "mousepeek": {
       "command": "node",
-      "args": ["/path/to/mousepeek/tools/mcp-server.mjs", "--root", "/path/to/target-repo"]
+      "args": ["/path/to/mousepeek/tools/mcp-server.mjs"]
     }
   }
 }
 ```
 
+> **Single server across multiple repositories**: Every MCP tool accepts an optional `root` parameter (defaulting to `--root <dir>` if passed at startup, otherwise `cwd`) and maintains an isolated warm `LazyAstCache` per repository. Pass `"--root", "/path/to/target-repo"` only if you want a fixed default root.  
 > If `rg` is installed outside your default `PATH`, add `"env": { "MOUSEPEEK_RG_BIN": "/path/to/rg" }`. Without `rg`, Stage-1 falls back automatically to `git grep` -> JS.
 
 ### CLI Walkthrough

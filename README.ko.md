@@ -42,12 +42,13 @@ npm install
   "mcpServers": {
     "mousepeek": {
       "command": "node",
-      "args": ["/path/to/mousepeek/tools/mcp-server.mjs", "--root", "/path/to/target-repo"]
+      "args": ["/path/to/mousepeek/tools/mcp-server.mjs"]
     }
   }
 }
 ```
 
+> **단일 서버로 멀티 저장소 공유**: 모든 6개 MCP 도구는 선택적 `root` 파라미터를 지원하며 저장소별로 독립된 `LazyAstCache`를 메모리에 유지합니다. 프로젝트마다 서버를 중복 등록할 필요 없이 `--root`를 생략하고 호출 시 `root` 경로를 전달하거나, 고정 기본 경로가 필요할 때만 `"--root", "/path/to/target-repo"`를 추가하세요.  
 > `rg`가 기본 `PATH` 밖에 있다면 `"env": { "MOUSEPEEK_RG_BIN": "/path/to/rg" }`를 추가하세요. `rg`가 없어도 1단계 스캔은 `git grep` -> JS로 자동 폴백합니다.
 
 ### CLI 맛보기
