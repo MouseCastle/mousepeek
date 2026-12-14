@@ -36,6 +36,21 @@ npm install
 - **Global alias (optional)**: Run `npm link` in the repo root to expose `mousepeek`, `mpeek`, and `mousepeek-mcp` globally.
 - **Run regression tests**: `npm test` compiles all 11 `.scm` queries and runs edge-case, concurrency, P0/P1 CLI, and MCP stdio tests.
 
+### MCP Client Configuration (Claude Code / Antigravity / Cursor)
+
+```json
+{
+  "mcpServers": {
+    "mousepeek": {
+      "command": "node",
+      "args": ["/path/to/mousepeek/tools/mcp-server.mjs", "--root", "/path/to/target-repo"]
+    }
+  }
+}
+```
+
+> If `rg` is installed outside your default `PATH`, add `"env": { "MOUSEPEEK_RG_BIN": "/path/to/rg" }`. Without `rg`, Stage-1 falls back automatically to `git grep` -> JS.
+
 ### CLI Walkthrough
 
 ```bash
@@ -133,9 +148,16 @@ Both arms used the same `flash` model, identical pre-change analysis prompts, an
 
 *\*v0.3 CLI runs executed 3 subagents concurrently (contending on disk/CPU) and paid per-call shell+Node cold start; `mousepeek mcp` removes per-call startup and rule-loading tokens. \*\*Single-run variance in `vite` v0.3 reflected a 9.4k-token final report vs 3k in v0.2.*
 
-**Takeaway — When `mousepeek` helps vs when `rg` alone is enough:**
-- **Clear win for `mousepeek`**: Unfamiliar large codebases (`1,000+` files), blind discovery, macro-heavy C/C++ headers, and multi-hop inheritance / trait audits (`refs --subclasses SQLCompiler --product-only` finds **7/7** Django subclasses including import-alias overrides like `BaseSQLDeleteCompiler`, whereas `rg "class .*\(SQLCompiler"` finds only **4/7**; `ripgrep` `Matcher`/`Sink` drops `-31.3%` turns and `-31.4%` tokens).
-- **Use MCP mode for short/small tasks**: In CLI mode, Turn-1 rule-loading (~3–4k tokens) and per-call Node/shell startup still add wall-time latency on `< 10`-turn known-path tasks. Running `mousepeek mcp` brings warm 3-file `skeleton` latency to **5–17ms** and avoids rule-file loading. For pure 1-file literal string lookups, plain `rg` alone is still completely fine.
+**Takeaway — Practical Usage Guide:**
+
+| Environment / Task | Recommended Setup | Why |
+| :--- | :--- | :--- |
+| **MCP-capable host** (Claude Code, Antigravity, Cursor) | **`mousepeek mcp`** as default navigator | Keeps WASM grammars + AST cache hot in memory (**5–17ms** warm 3-file `skeleton`), skips Turn-1 rule-doc loading, and covers all non-binary text files via `rg` Stage-1.* |
+| **CLI-only agent** (large repos, blind discovery, C++ macros, `--subclasses`, `changed`) | **Skill/Plugin + `mousepeek` CLI** | Strong turn/token reduction (`-25%` to `-42%` turns, `-31%` to `-44%` tokens) and 100% recall on multi-hop/alias inheritance (`django` `SQLCompiler` 7/7 vs `rg` 4/7). |
+| **Known 1–2 file literal lookup** (`< 10` turns, CLI-only) | **Plain `rg` + line-range read** | Avoids CLI per-call shell/Node startup and Turn-1 rule-loading overhead when structural compression is not needed. |
+| **Compiler-grade types, templates, or overload resolution** | **Pair with LSP** (`clangd`, `pyright`, `rust-analyzer`, `tsserver`) | `mousepeek` is a syntax/AST navigator without a compiler or preprocessor; pair it with LSP or builds when semantic type proof is required. |
+
+*\*Note: MCP's 5–17ms warm latency is verified by deterministic benchmarks and stdio unit tests; full live MCP-host E2E turn/token runs have not yet been measured separately from CLI mode.*
 
 ## Components
 

@@ -35,6 +35,21 @@ npm install
 - **전역 명령어 설치 (선택)**: 저장소 루트에서 `npm link`를 실행하면 `mousepeek`, `mpeek`, `mousepeek-mcp` 명령을 어디서나 호출할 수 있습니다.
 - **회귀 테스트 실행**: `npm test`로 11개 언어 `.scm` 쿼리 컴파일, 멀티 에이전트 동시성, P0/P1 CLI, MCP stdio 테스트를 검증할 수 있습니다.
 
+### MCP 클라이언트 설정 예시 (Claude Code / Antigravity / Cursor)
+
+```json
+{
+  "mcpServers": {
+    "mousepeek": {
+      "command": "node",
+      "args": ["/path/to/mousepeek/tools/mcp-server.mjs", "--root", "/path/to/target-repo"]
+    }
+  }
+}
+```
+
+> `rg`가 기본 `PATH` 밖에 있다면 `"env": { "MOUSEPEEK_RG_BIN": "/path/to/rg" }`를 추가하세요. `rg`가 없어도 1단계 스캔은 `git grep` -> JS로 자동 폴백합니다.
+
 ### CLI 맛보기
 
 ```bash
@@ -109,9 +124,16 @@ node tools/mousepeek.mjs mcp --root /path/to/repo
 
 *\*v0.3 CLI 실행은 3개 서브에이전트를 동시 병렬 실행(디스크/CPU 경합)했고 호출당 셸+Node 기동 비용을 포함합니다. 상주형 `mousepeek mcp`를 쓰면 호출당 기동 비용과 첫 턴 규칙 로딩이 제거됩니다. \*\*`vite` v0.3 단일 실행 편차는 최종 보고서 출력량이 9.4k 토큰(v0.2는 3k)으로 길어진 영향이 포함돼 있습니다.*
 
-**정리 — 언제 `mousepeek`이 유리하고, 언제 `rg`만으로 충분한가:**
-- **`mousepeek` v0.3이 확실히 유리한 경우**: 1,000파일 이상의 생소한 대형 코드베이스, Blind 탐색, 매크로가 많은 C/C++ 헤더, 그리고 다단계 상속/트레이트 구현체 감사 (`refs --subclasses SQLCompiler --product-only`는 import alias인 `BaseSQLDeleteCompiler` 등까지 포함해 **7/7**을 1샷 추출하는 반면, `rg "class .*\(SQLCompiler"`는 **4/7**만 탐지; `ripgrep` `Matcher`/`Sink` 감사에서 턴 **-31.3%** / 총 토큰 **-31.4%** 절감).
-- **짧거나 작은 작업은 MCP 모드 권장**: CLI 모드에서는 첫 턴 규칙 문서 로딩(~3~4k 토큰)과 호출당 Node 기동 시간이 10턴 미만 작업의 벽시계 시간에 영향을 줍니다. `mousepeek mcp`를 쓰면 웜 3파일 `skeleton`이 **5~17ms**까지 줄어들고 규칙 로딩 세금이 사라집니다. 단순 1파일 리터럴 검색은 `rg` 단독으로 충분합니다.
+**정리 — 실사용 권장 기준:**
+
+| 환경 / 작업 유형 | 권장 구성 | 이유 |
+| :--- | :--- | :--- |
+| **MCP 지원 호스트** (Claude Code, Antigravity, Cursor) | **`mousepeek mcp`** 기본 탐색 도구 | WASM 문법과 AST 캐시 메모리 상주(웜 3파일 `skeleton` **5~17ms**), 첫 턴 규칙 로딩 제거, `rg` 1단계로 전 텍스트 파일 누락 0건.* |
+| **CLI 전용 에이전트** (대형 저장소, Blind 탐색, C++ 매크로, `--subclasses`, `changed`) | **Skill/Plugin + `mousepeek` CLI** | 턴 **-25% ~ -42%**, 총 토큰 **-31% ~ -44%** 절감 및 다단계/별칭 상속 100% 탐지 (`django` `SQLCompiler` 7/7 vs `rg` 4/7). |
+| **이미 아는 1~2파일 단순 리터럴 검색** (10턴 미만, CLI 전용) | **단독 `rg` + 라인 범위 읽기** | 구조 압축 이득이 적은 국소 조회에서는 CLI 호출당 셸/Node 기동과 규칙 로딩 비용을 피하는 편이 빠름. |
+| **컴파일러 수준 타입/템플릿/오버로드 정밀 해석** | **LSP 병행** (`clangd`, `pyright`, `rust-analyzer`, `tsserver`) | `mousepeek`은 전처리기/타입 체커 없는 구문 AST 도구이므로 정밀한 시맨틱 검증은 LSP 또는 빌드와 병행 권장. |
+
+*\*참고: 상주 MCP의 5~17ms 웜 레이턴시는 결정적 벤치마크와 stdio 단위 테스트로 검증되었으며, 실제 MCP 호스트 환경에서의 풀 E2E 턴/토큰 비교는 CLI 모드와 별도로 아직 실측되지 않았습니다.*
 
 ## 구성 요소
 
