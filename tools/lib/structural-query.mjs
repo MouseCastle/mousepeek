@@ -187,9 +187,13 @@ export async function cmdStructuralRefs(root, cfg, words, opts) {
   const testGlobs = cfg.classify.test;
   const excludeGlobs = cfg.classify.exclude;
 
-  const filterRel = (rel) => {
+  const filterRepoRel = (rel) => {
     if (!rel || !isCodeFile(rel) || isExcludedPath(rel)) return false;
     if (excludeGlobs.length && matchGlobs(rel, excludeGlobs)) return false;
+    return true;
+  };
+
+  const matchesOutputScope = (rel) => {
     if (effectivePaths.length && !effectivePaths.some(p => rel === p || rel.startsWith(`${p}/`))) return false;
     if (effectiveExcludes.length) {
       const low = rel.toLowerCase();
@@ -198,16 +202,18 @@ export async function cmdStructuralRefs(root, cfg, words, opts) {
     return true;
   };
 
+  const filterRel = (rel) => filterRepoRel(rel) && matchesOutputScope(rel);
+
   let allCodeCache = null;
-  const getAllCodeFiles = () => {
+  const getAllCodeFiles = (scoped = true) => {
     if (!allCodeCache) {
       allCodeCache = orderCodeFiles(
-        collectFiles(root, cfg).filter(filterRel),
+        collectFiles(root, cfg).filter(filterRepoRel),
         testGlobs,
         noTests
       );
     }
-    return allCodeCache;
+    return scoped ? allCodeCache.filter(matchesOutputScope) : allCodeCache;
   };
 
   const cache = sharedCache || new LazyAstCache(root);
@@ -231,16 +237,18 @@ export async function cmdStructuralRefs(root, cfg, words, opts) {
       for (const n of toSearch) expandedNames.add(n);
 
       const searchTokens = [...new Set(toSearch.map(n => normalizeBaseToken(n).tail).filter(Boolean))];
+      // Expand transitive inheritance across the full repo so intermediate ancestors outside `--path`
+      // still propagate to subclasses inside `--path`; apply `--path`/`--exclude` when collecting output.
       const fastHits = prefilterMatchingFiles(root, searchTokens, {
         wordBoundary: true,
         ignoreCase,
         andMode: false,
         regex: false,
-        paths: effectivePaths
+        paths: []
       });
       const candidatePool = fastHits !== null
-        ? orderCodeFiles([...fastHits].filter(filterRel), testGlobs, noTests)
-        : getAllCodeFiles();
+        ? orderCodeFiles([...fastHits].filter(filterRepoRel), testGlobs, noTests)
+        : getAllCodeFiles(false);
 
       const newFiles = candidatePool.filter(rel => !parsedByFile.has(rel));
       const budgetLeft = Math.max(0, MAX_STRUCTURAL_FILES - scannedFiles);
@@ -279,7 +287,7 @@ export async function cmdStructuralRefs(root, cfg, words, opts) {
             foundKeys.add(key);
             const passesKind = !kindSet.size || kindSet.has(sym.kind);
             const passesWord = matchSymName(sym);
-            if (passesKind && passesWord) {
+            if (passesKind && passesWord && matchesOutputScope(rel)) {
               matches.push({ rel, cls, sym, depth, via });
             }
           }

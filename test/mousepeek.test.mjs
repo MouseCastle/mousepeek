@@ -368,6 +368,18 @@ describe('CLI end-to-end smoke tests on edge-case fixtures', () => {
       const subOut = runCli(['refs', '--root', dir, '--subclasses', 'Compiler'], env);
       assert.match(subOut, /base\.py:3-4\s+\[class\]\s+InsertCompiler : Compiler/);
       assert.match(subOut, /backend\.py:2-4\s+\[class\]\s+InsertCompiler : BaseInsertCompiler\s+\(via InsertCompiler\)/);
+
+      // Scoped --path must still discover transitive subclasses whose intermediate ancestor lives outside --path
+      fs.mkdirSync(path.join(dir, 'backends'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'backends', 'pg.py'), [
+        'from base import InsertCompiler as BaseInsertCompiler',
+        'class PgInsertCompiler(BaseInsertCompiler):',
+        '    pass',
+        ''
+      ].join('\n'));
+      const scopedSub = runCli(['refs', '--root', dir, '--subclasses', 'Compiler', '--path', 'backends'], env);
+      assert.match(scopedSub, /backends\/pg\.py:2-3\s+\[class\]\s+PgInsertCompiler : BaseInsertCompiler\s+\(via InsertCompiler\)/);
+      assert.doesNotMatch(scopedSub, /base\.py:/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
