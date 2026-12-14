@@ -16,7 +16,7 @@ AI coding agents rarely burn tokens because they lack a search tool. Most explor
 
 - **Bounded 3-step discovery (`start -> skeleton -> peek/body`)**: Map candidate files, inspect declaration skeletons (with inheritance/implements on one line, auto-inlining short files <= 80 lines), then read only the symbols or ranges needed. When paths are already known, `skeleton`/`body` lazily initialize a `base` session without forcing a `find start` turn.
 - **`rg`-accelerated Stage-1 + targeted WASM AST (no stale DB, no native build)**: Uses `rg` when installed (automatically falling back to `git grep` -> JS) across all non-binary text files—so `refs` never silently drops extensions—and lazily loads only the Tree-sitter `.wasm` + `.scm` grammars needed for matched code files. Incremental caches (including packed `skipSpans` for `--code-only`) live out-of-tree in the OS temp directory using lock-free atomic merges.
-- **Structural AST queries & optional persistent MCP server**: Supports `-C`/`-A`/`-B` context lines, `-l`/`-c` summaries, `--defs`/`--kind`, and transitive + import-alias `--subclasses <Base>` in 1 shot, plus an optional zero-dependency stdio MCP server (`mousepeek mcp` / `mousepeek-mcp`) that keeps WASM grammars and AST caches warm in memory.
+- **Structural AST queries & optional persistent MCP server**: Supports `-C`/`-A`/`-B` context lines, `-l`/`-c` summaries, `--defs`/`--kind`, and transitive + import/cross-file type-alias `--subclasses <Base>` in 1 shot, plus an optional zero-dependency stdio MCP server (`mousepeek mcp` / `mousepeek-mcp`) that keeps WASM grammars and AST caches warm in memory.
 - **Respect prompt cache and stdout budgets**: Batches lookups per turn and caps verbose outputs at ~8.5 KB with directory distribution and exclude hints so tool outputs do not silently truncate.
 - **Honest uncertainty**: Pure syntax parsers do not run a compiler or preprocessor. When AST `ERROR` nodes or macros are detected, `mousepeek` surfaces an explicit `# uncertainty:` line with a `refs` cross-check hint instead of guessing.
 - **Good fit / Less needed**: Most useful when scoping multi-file or cross-module edits. If you already know the exact 1–2 files and line range, plain `read`/`grep` is often enough; when compiler-grade type resolution or overload inference is needed, pair `mousepeek` with an LSP (`clangd`, `pyright`, `rust-analyzer`, `tsserver`).
@@ -31,7 +31,7 @@ npm install
 
 ### Usage Modes
 - **Install as a Skill or Plugin (recommended for CLI agents)**: Run `npm run export:skill` or `npm run export:antigravity` / `npm run export:claude` so navigation rules load on demand only for coding tasks. See [`export/README.md`](./export/README.md) for paths and options (including `--self-contained`).
-- **Run as a persistent stdio MCP Server (recommended for MCP hosts)**: Run `node tools/mcp-server.mjs --root /path/to/repo` (or `mousepeek mcp` / `mousepeek-mcp`) to expose 6 compact tools (`mousepeek_start`, `mousepeek_skeleton`, `mousepeek_peek`, `mousepeek_body`, `mousepeek_refs`, `mousepeek_changed`) with warm in-memory WASM grammars and AST cache.
+- **Run as a persistent stdio MCP Server (recommended for MCP hosts)**: Run `node tools/mcp-server.mjs --root /path/to/repo` (or `mousepeek mcp` / `mousepeek-mcp`) to expose 6 compact tools (`mousepeek_start`, `mousepeek_skeleton`, `mousepeek_peek`, `mousepeek_body`, `mousepeek_refs`, `mousepeek_changed`) with warm in-memory WASM grammars and AST cache. Supports both NDJSON and header-order-independent `Content-Length` framing, and keeps 8.5 KB per-call budgets without tripping CLI's 3/5-round refusal on parallel batches.
 - **Run CLI directly (Zero-config, Node.js 18+)**: Runs directly against any target repo without copying files or leaving temporary artifacts behind. Automatically accelerates Stage-1 scans with `rg` when on `PATH` (or via `MOUSEPEEK_RG_BIN`), with `git grep` and JS fallback.
 - **Global alias (optional)**: Run `npm link` in the repo root to expose `mousepeek`, `mpeek`, and `mousepeek-mcp` globally.
 - **Run regression tests**: `npm test` compiles all 11 `.scm` queries and runs edge-case, concurrency, P0/P1 CLI, and MCP stdio tests.
@@ -67,7 +67,7 @@ node tools/mousepeek.mjs peek --root /path/to/repo SessionManager::refresh
 node tools/mousepeek.mjs refs --root /path/to/repo -c --code-only --no-tests refresh_token
 node tools/mousepeek.mjs refs --root /path/to/repo -C 2 --path src/auth --code-only refresh_token
 
-# Structural AST search (definitions, kinds, direct + transitive + import-alias subclasses / trait impls)
+# Structural AST search (definitions, kinds, direct + transitive + import/cross-file type-alias subclasses / trait impls)
 node tools/mousepeek.mjs refs --root /path/to/repo --subclasses SQLCompiler --product-only
 node tools/mousepeek.mjs refs --root /path/to/repo --defs --kind class,interface --path src/
 

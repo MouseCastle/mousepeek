@@ -7,7 +7,7 @@ The scripts in this directory package those sources into platform-standard **Ski
 
 ## 1. Export as an Agent Skill (Antigravity / Claude Code / Codex)
 
-Generates a standard `SKILL.md` + `references/` + `scripts/` bundle that loads on demand only for code navigation and verification tasks.
+Generates a standard `SKILL.md` + `references/` + `scripts/` bundle (including both `scripts/mousepeek.mjs` CLI and `scripts/mcp-server.mjs` stdio MCP server) that loads on demand only for code navigation and verification tasks.
 
 ```bash
 # Default output: dist/skill/mousepeek/

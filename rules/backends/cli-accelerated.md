@@ -45,13 +45,13 @@ mousepeek refs --subclasses <Base> [--product-only] [--path <dir>]
 # Added / edited / removed symbols + 1-hop callers impact vs HEAD (or --base-ref)
 mousepeek changed [--base-ref HEAD] [--callers N|--no-impact] [--product-only] [--path|-p <dir|file>] [--exclude|-x <substr>]
 
-# Optional persistent stdio MCP server (keeps WASM grammars + AST cache warm in memory)
+# Optional persistent stdio MCP server (warm WASM + AST cache; keeps 8.5KB budgets without CLI 3/5-round refusal)
 mousepeek mcp [--root <target-dir>]
 ```
 
 - `refs` searches all non-binary text files (no silent extension drops) and prints matches ordered **product -> test -> generated -> docs** (lockfiles deprioritized to `generated`) with enclosing symbol `qualname`.
 - Use `-c`/`--count` or `-l`/`--files` to map match distribution before narrowing; use `-C 2` (or `-A`/`-B`) for multiline calls, decorators, or templates without extra `body` reads.
-- Use `--subclasses <Base>` for hierarchy/override audits (resolves multi-hop inheritance and import aliases like `import Foo as BaseFoo`) and `--defs --kind <k>` for definition-only lookup.
+- Use `--subclasses <Base>` for hierarchy/override audits (resolves multi-hop inheritance, scoped import aliases like `import Foo as BaseFoo`, and cross-file type aliases like C++ `using`/`typedef` or TS/Rust `export type`/`pub use`) and `--defs --kind <k>` for definition-only lookup.
 - On large repos, combine `--path <dir|file>` (repeatable or comma-separated), `--code-only` (AST comment/string stripping with warm `skipSpans` cache), and `--no-tests` to cut noise immediately.
 - For high-frequency virtual methods (`read`/`write`) or multi-token signatures, filter in one call with `--and` (all tokens on the same line) or `-E`/`--regex`. If one file hogs the matches, follow the `# top matching file:` hint and re-run with `--exclude` / `-x <file>`.
 - Query multiple keywords together (`refs --path <dir> word1 word2`) instead of splitting calls. If exact matches return 0, `refs` hints `--substring` / `-i`.
