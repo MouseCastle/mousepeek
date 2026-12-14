@@ -1,7 +1,7 @@
 {
   "name": "mousepeek",
-  "version": "0.2.0",
-  "description": "Bounded 3-step code navigation and symbol-diff CLI for AI coding agents — Tree-sitter AST + declarative .scm queries, zero native build.",
+  "version": "0.3.0",
+  "description": "Bounded 3-step code navigation, structural AST search, and symbol-diff CLI + MCP server for AI coding agents — rg/git-grep Stage-1 + Tree-sitter WASM AST.",
   "type": "module",
   "license": "MIT",
   "author": "MouseCastle",
@@ -11,6 +11,8 @@
     "code-navigation",
     "ast",
     "cli",
+    "mcp",
+    "ripgrep",
     "agent-skills",
     "claude-code",
     "codex",
@@ -43,7 +45,8 @@
   },
   "bin": {
     "mousepeek": "./tools/mousepeek.mjs",
-    "mpeek": "./tools/mousepeek.mjs"
+    "mpeek": "./tools/mousepeek.mjs",
+    "mousepeek-mcp": "./tools/mcp-server.mjs"
   },
   "scripts": {
     "test": "node --test test/mousepeek.test.mjs",

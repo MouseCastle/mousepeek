@@ -176,7 +176,8 @@ export async function cmdStructuralRefs(root, cfg, words, opts) {
     filesOnly = false,
     countOnly = false,
     subclasses = [],
-    kinds = []
+    kinds = [],
+    sharedCache = null
   } = opts;
 
   const kindSet = parseKinds(kinds);
@@ -209,7 +210,7 @@ export async function cmdStructuralRefs(root, cfg, words, opts) {
     return allCodeCache;
   };
 
-  const cache = new LazyAstCache(root);
+  const cache = sharedCache || new LazyAstCache(root);
   const matches = [];
   let scannedFiles = 0;
   let skippedFiles = 0;

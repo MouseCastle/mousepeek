@@ -94,8 +94,9 @@ export class LazyAstCache {
 
   async get(rel, { includeCodeLines = false } = {}) {
     const isCode = isCodeFile(rel);
+    const sig = this._fileSig(rel);
     const cachedMem = this.mem.get(rel);
-    if (cachedMem) {
+    if (cachedMem && (!sig || cachedMem.sig === sig)) {
       if (!includeCodeLines || cachedMem.codeLines !== null || !isCode) {
         return cachedMem;
       }
@@ -106,7 +107,6 @@ export class LazyAstCache {
       }
     }
 
-    const sig = this._fileSig(rel);
     const prev = sig ? this.disk.files[rel] : null;
     if (prev && prev.sig === sig && Array.isArray(prev.symbols)) {
       const hasSpans = Array.isArray(prev.skipSpans);
@@ -118,6 +118,7 @@ export class LazyAstCache {
           codeLines = text !== null ? maskSkipSpans(text.split(/\r?\n/), skipSpans) : null;
         }
         const entry = {
+          sig,
           symbols: prev.symbols,
           calls: prev.calls || [],
           imports: prev.imports || [],
@@ -132,6 +133,7 @@ export class LazyAstCache {
 
     const text = readText(this.root, rel);
     const res = await analyzeFile(rel, text, { includeCodeLines });
+    res.sig = sig;
     this.mem.set(rel, res);
     if (sig && isCode) {
       this.disk.files[rel] = {

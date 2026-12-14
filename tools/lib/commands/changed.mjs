@@ -122,7 +122,8 @@ export async function cmdChanged(root, cfg, baseRef, opts = {}) {
     noImpact = false,
     noTests = false,
     paths = [],
-    excludes = []
+    excludes = [],
+    sharedCache = null
   } = opts;
   const effCallers = noImpact || maxCallers === 0 ? 0 : (maxCallers ?? 12);
 
@@ -182,7 +183,7 @@ export async function cmdChanged(root, cfg, baseRef, opts = {}) {
   const impactTargets = [...edited, ...removed].slice(0, MAX_IMPACT_SYMBOLS);
   if (effCallers > 0 && impactTargets.length) {
     const allFiles = collectFiles(root, cfg);
-    const cache = new LazyAstCache(root);
+    const cache = sharedCache || new LazyAstCache(root);
     const header = `\n## Impact (1-hop callers, ${noTests ? 'product-only' : 'product-first'} | bounded)`;
     lines.push(header);
     let usedChars = lines.reduce((acc, s) => acc + s.length + 1, 0);

@@ -13,8 +13,9 @@ AI 코딩 에이전트가 코드 탐색 단계에서 토큰을 많이 소비하�
 
 `mousepeek`은 상주 데몬이나 무거운 전 파일 그래프 DB 대신, 탐색 흐름을 **① 규칙(Rules/Skill)** 과 **② 2단계 타겟 AST CLI(`tools/mousepeek.mjs`)** 두 층으로 나누어 다음 원칙을 따릅니다.
 
-- **3걸음 한정 탐색(`start → skeleton → peek/body`)**: 후보 파일 파악, 선언부·상속 뼈대 확인(80줄 이하 짧은 파일은 본문 자동 인라인), 필요한 심볼·구간 본문 조회를 단계별로 묶어 턴 수와 불필요한 전체 파일 읽기를 줄입니다.
-- **데몬 없음 · Stale DB 없음 · 네이티브 빌드 없음**: 1단계 어휘 사전 필터(`git grep -l -I --untracked`, 비-git 폴더는 JS 폴백)로 후보 파일만 추린 뒤 해당 확장자의 `.wasm`과 `.scm`만 지연 로딩합니다. 세션 상태와 증분 캐시는 대상 저장소 밖 OS 임시 디렉터리에 락 없는 원자적 병합으로 저장합니다.
+- **3걸음 한정 탐색(`start -> skeleton -> peek/body`)**: 후보 파일 파악, 선언부/상속 뼈대 확인(80줄 이하 짧은 파일은 본문 자동 인라인), 필요한 심볼/구간 본문 조회를 단계별로 묶어 턴 수와 불필요한 전체 파일 읽기를 줄입니다. 파일 경로를 이미 아는 경우에는 `find start` 없이 바로 `skeleton`/`body`를 호출할 수 있습니다(`base` 세션 자동 초기화).
+- **`rg` 가속 1단계 + 타겟 WASM AST (Stale DB 없음, 네이티브 빌드 없음)**: `rg`가 설치돼 있으면 1단계 스캔에 `rg`를 우선 사용하고(`git grep` -> JS 자동 폴백), 바이너리를 제외한 모든 텍스트 파일을 누락 없이 검색한 뒤 매칭된 코드 파일에만 Tree-sitter `.wasm`과 `.scm`을 지연 로딩합니다. `--code-only` 주석 마스킹 범위(`skipSpans`)까지 OS 임시 디렉터리 증분 캐시에 원자적 병합으로 저장합니다.
+- **AST 구조 검색 및 선택적 상주 MCP 서버**: `refs`의 컨텍스트 라인(`-C`/`-A`/`-B`), 파일/개수 요약(`-l`/`-c`), AST 정의/다단계+별칭 상속 조회(`--defs`, `--kind`, `--subclasses`)와 함께, WASM 문법 및 AST 캐시를 메모리에 상주시키는 무의존성 stdio MCP 서버(`mousepeek mcp` / `mousepeek-mcp`)를 제공합니다.
 - **프롬프트 캐시와 출력 예산 존중**: 탐색 도중 불필요한 왕복을 피하고, 대형 파일이나 다수 심볼 조회 시 출력을 약 8.5KB 이내로 제어해 도구 출력 잘림을 막습니다.
 - **정직한 한계 명시**: 전처리나 컴파일 없이 동작하는 Tree-sitter AST 기반이며, `ERROR` 노드나 매크로가 감지되면 추측하지 않고 `# uncertainty:` 신호와 어휘 검색(`refs`) 폴백 힌트를 함께 표시합니다. 정밀한 타입 해석이 필요한 경우에는 LSP 병행을 권장합니다.
 - **잘 맞는 경우 / 덜 필요한 경우**: 여러 파일·모듈에 걸친 수정 영향 범위를 잡을 때 유용하며, 이미 정확한 1~2개 파일과 패턴을 알고 있는 아주 국소적인 검색은 기본 `grep`/`read`만으로 충분할 수 있습니다.
@@ -28,29 +29,37 @@ npm install
 ```
 
 ### 사용 방식
-- **Skill / Plugin으로 설치 (권장)**: `npm run export:skill` 또는 `npm run export:antigravity` / `npm run export:claude`로 패키징해 설치하면, 코드 탐색·수정 요청 시 온디맨드로 로드됩니다. 자세한 옵션(`--self-contained` 포함)은 [`export/README.md`](./export/README.md)를 참고하세요.
-- **CLI 단독 실행 (Zero-config, 네이티브 빌드 불필요)**: Node.js 18+와 순수 WASM 문법(`web-tree-sitter` + `tree-sitter-wasms`)으로 동작하며, 대상 저장소를 오염시키지 않고 바로 실행할 수 있습니다.
-- **전역 명령어 설치 (선택)**: 저장소 루트에서 `npm link`를 실행하면 `mousepeek`과 짧은 별칭 `mpeek` 명령을 어디서나 호출할 수 있습니다.
-- **회귀 테스트 실행**: `npm test`로 11개 언어 `.scm` 쿼리 컴파일, 멀티 에이전트 동시성, 엣지 케이스 회귀 픽스처를 검증할 수 있습니다.
+- **Skill / Plugin으로 설치 (CLI 에이전트 권장)**: `npm run export:skill` 또는 `npm run export:antigravity` / `npm run export:claude`로 패키징해 설치하면, 코드 탐색/수정 요청 시 온디맨드로 로드됩니다. 자세한 옵션(`--self-contained` 포함)은 [`export/README.md`](./export/README.md)를 참고하세요.
+- **상주형 stdio MCP 서버 실행 (MCP 지원 호스트 권장)**: `node tools/mcp-server.mjs --root /path/to/repo` (또는 `mousepeek mcp` / `mousepeek-mcp`)로 6개 간결한 MCP 도구(`mousepeek_start`, `mousepeek_skeleton`, `mousepeek_peek`, `mousepeek_body`, `mousepeek_refs`, `mousepeek_changed`)를 메모리 상주 WASM/캐시 상태로 제공합니다.
+- **CLI 단독 실행 (Zero-config, 네이티브 빌드 불필요)**: Node.js 18+와 순수 WASM 문법(`web-tree-sitter` + `tree-sitter-wasms`)으로 동작하며, `PATH`(또는 `MOUSEPEEK_RG_BIN`)에 `rg`가 있으면 1단계 스캔을 자동 가속합니다.
+- **전역 명령어 설치 (선택)**: 저장소 루트에서 `npm link`를 실행하면 `mousepeek`, `mpeek`, `mousepeek-mcp` 명령을 어디서나 호출할 수 있습니다.
+- **회귀 테스트 실행**: `npm test`로 11개 언어 `.scm` 쿼리 컴파일, 멀티 에이전트 동시성, P0/P1 CLI, MCP stdio 테스트를 검증할 수 있습니다.
 
 ### CLI 맛보기
 
 ```bash
-# 1걸음: 저장소 구조(대형 저장소 자동 깊이 2 압축) + 키워드별 후보 파일 (WASM 미사용)
+# 1걸음(경로를 이미 알면 생략 가능): 저장소 구조 + 키워드별 후보 파일 (WASM 미사용)
 node tools/mousepeek.mjs find start --root /path/to/repo auth token refresh
 
-# 2걸음: 후보 파일의 선언부·상속/헤딩 뼈대 확인 (80줄 이하 짧은 파일은 본문 자동 인라인)
+# 2걸음: 후보 파일의 선언부/상속/헤딩 뼈대 확인 (80줄 이하 자동 인라인, 세션 자동 초기화)
 node tools/mousepeek.mjs find skeleton --root /path/to/repo src/auth/session.py src/auth/tokens.py
 
 # 3걸음(1-shot): 심볼 본문(160줄 캡) + AST 1홉 callees/imports + 균형 callers + 불확실성 카운트
 node tools/mousepeek.mjs peek --root /path/to/repo SessionManager::refresh
 
-# 어휘/정규식 참조 검색 (경로 지정/제외, OR/AND, 정규식, AST 코드·제품 전용 필터, 감싼 심볼 함께 표시)
-node tools/mousepeek.mjs refs --root /path/to/repo --path src/auth --code-only --no-tests refresh_token revoke_token
-node tools/mousepeek.mjs refs --root /path/to/repo --code-only --no-tests --and write Storage
+# 전 텍스트 파일 어휘/정규식 검색 (-C 컨텍스트, -l/-c 요약, --and, -E, --code-only)
+node tools/mousepeek.mjs refs --root /path/to/repo -c --code-only --no-tests refresh_token
+node tools/mousepeek.mjs refs --root /path/to/repo -C 2 --path src/auth --code-only refresh_token
+
+# AST 구조 검색 (정의/종류 필터, 다단계 및 import alias 포함 서브클래스/트레이트 구현체 1샷 조회)
+node tools/mousepeek.mjs refs --root /path/to/repo --subclasses SQLCompiler --product-only
+node tools/mousepeek.mjs refs --root /path/to/repo --defs --kind class,interface --path src/
 
 # 작업 완료 후: HEAD 대비 리프 수정 심볼 + 컴팩트 diff 미리보기 + 1홉 제품 호출자 원샷 확인
 node tools/mousepeek.mjs changed --root /path/to/repo --product-only
+
+# 선택적 상주형 stdio MCP 서버 (NDJSON + Content-Length 자동 감지)
+node tools/mousepeek.mjs mcp --root /path/to/repo
 ```
 
 ## 벤치마크
@@ -107,7 +116,7 @@ node tools/mousepeek.mjs changed --root /path/to/repo --product-only
 | **공통 불변 원칙** | [`rules/00-core.md`](./rules/00-core.md) | 턴 예산, 프롬프트 캐시 보호, 정직한 불확실성, `qualname` 기록, Zero-config |
 | **워크플로우 규칙** | [`rules/workflows/`](./rules/workflows/) | 3걸음 한정 탐색([`locate.md`](./rules/workflows/locate.md)), 수정·사후 검증([`edit-verify.md`](./rules/workflows/edit-verify.md)), 리팩토링 경계([`refactor-scope.md`](./rules/workflows/refactor-scope.md)) |
 | **백엔드 매핑** | [`rules/backends/`](./rules/backends/) | 기본 도구 병렬 배칭([`native-tools.md`](./rules/backends/native-tools.md)), CLI 가속([`cli-accelerated.md`](./rules/backends/cli-accelerated.md)) |
-| **타겟 AST CLI · 쿼리** | [`tools/`](./tools/), [`queries/`](./queries/) | 2단계 타겟 AST CLI([`mousepeek.mjs`](./tools/mousepeek.mjs)), 지연 로딩 AST 엔진([`_ast.mjs`](./tools/_ast.mjs)), 11개 언어 선언적 쿼리([`queries/*.scm`](./queries/)) |
+| **타겟 AST CLI / MCP / 쿼리** | [`tools/`](./tools/), [`queries/`](./queries/) | 2단계 `rg`/AST CLI([`mousepeek.mjs`](./tools/mousepeek.mjs)), 상주형 stdio MCP 서버([`mcp-server.mjs`](./tools/mcp-server.mjs)), 지연 로딩 AST 엔진([`_ast.mjs`](./tools/_ast.mjs)), 11개 언어 선언적 쿼리([`queries/*.scm`](./queries/)) |
 | **회귀 테스트 · 오프라인 분석** | [`test/`](./test/), [`eval/`](./eval/) | 11개 언어 쿼리·동시성 회귀 테스트([`mousepeek.test.mjs`](./test/mousepeek.test.mjs)) 및 4분류 우회 분석기([`analyze-bypasses.mjs`](./eval/analyze-bypasses.mjs)) |
 | **템플릿 · 체크리스트** | [`templates/`](./templates/), [`checklists/`](./checklists/) | 3종 수정 범위 목록([`scope-plan.md`](./templates/scope-plan.md)), 선택형 설정([`mousepeek.toml`](./templates/mousepeek.toml)), 완료 점검([`edit-gate.md`](./checklists/edit-gate.md)) |
 | **패키징 · 배포** | [`export/`](./export/README.md) | SSOT 원본을 Skill(`SKILL.md`) · Plugin(`plugin.json`) 번들로 변환하고 링크·구문·쿼리 자동 검증 |

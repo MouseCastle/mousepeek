@@ -150,11 +150,11 @@ export function cmdFindStart(root, cfg, words, modeOverride, session = 'default'
   }
 }
 
-export async function cmdFindSkeleton(root, files, { noInline = false, session = 'default', defaultMode = 'base' } = {}) {
+export async function cmdFindSkeleton(root, files, { noInline = false, session = 'default', defaultMode = 'base', sharedCache = null } = {}) {
   const refused = consumeStep(root, 'skeleton', files, session, defaultMode);
   if (refused) die(refused);
 
-  const cache = new LazyAstCache(root);
+  const cache = sharedCache || new LazyAstCache(root);
   let remainingBudget = OUTPUT_MAX_CHARS;
 
   for (let fi = 0; fi < files.length; fi++) {
@@ -199,7 +199,7 @@ export async function cmdFindSkeleton(root, files, { noInline = false, session =
   cache.flush();
 }
 
-export async function cmdFindBody(root, cfg, targets, { session = 'default' } = {}) {
+export async function cmdFindBody(root, cfg, targets, { session = 'default', sharedCache = null } = {}) {
   const refused = consumeStep(root, 'body', targets, session, cfg?.find?.mode || 'base');
   if (refused) die(refused);
 
@@ -208,7 +208,7 @@ export async function cmdFindBody(root, cfg, targets, { session = 'default' } = 
     if (!allFiles) allFiles = collectFiles(root, cfg);
     return allFiles;
   };
-  const cache = new LazyAstCache(root);
+  const cache = sharedCache || new LazyAstCache(root);
   let remainingBudget = OUTPUT_MAX_CHARS;
 
   for (let ti = 0; ti < targets.length; ti++) {

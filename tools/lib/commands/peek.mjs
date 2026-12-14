@@ -21,7 +21,7 @@ import {
   resolveSymbolTargets
 } from '../symbols.mjs';
 
-export async function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bodyLines = null } = {}) {
+export async function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bodyLines = null, sharedCache = null } = {}) {
   if (!targets.length) die('Pass at least one symbol to peek (`symbol` or `file::symbol`).');
   if (targets.length > MAX_PEEK_TARGETS) {
     die(`peek accepts at most ${MAX_PEEK_TARGETS} targets per call, got ${targets.length}. Narrow candidates and retry.`);
@@ -41,7 +41,7 @@ export async function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallee
   }
 
   const every = collectFiles(root, cfg);
-  const cache = new LazyAstCache(root);
+  const cache = sharedCache || new LazyAstCache(root);
 
   for (let ti = 0; ti < targets.length; ti++) {
     const item = targets[ti];

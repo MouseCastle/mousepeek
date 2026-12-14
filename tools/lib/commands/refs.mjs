@@ -64,7 +64,8 @@ export async function cmdRefs(root, cfg, rawArgs, {
   countOnly = false,
   defsOnly = false,
   subclasses = [],
-  kinds = []
+  kinds = [],
+  sharedCache = null
 }) {
   const effectivePaths = [];
   for (const p of paths) {
@@ -109,7 +110,8 @@ export async function cmdRefs(root, cfg, rawArgs, {
       filesOnly,
       countOnly,
       subclasses,
-      kinds
+      kinds,
+      sharedCache
     });
   }
 
@@ -191,7 +193,7 @@ export async function cmdRefs(root, cfg, rawArgs, {
   }
   const ordered = [...buckets.product, ...buckets.test, ...buckets.generated, ...buckets.doc];
 
-  const cache = new LazyAstCache(root);
+  const cache = sharedCache || new LazyAstCache(root);
   const summaryMode = filesOnly || countOnly;
   const hasContext = !summaryMode && (beforeContext > 0 || afterContext > 0);
   let totalHits = 0;

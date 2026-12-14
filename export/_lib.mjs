@@ -26,10 +26,10 @@ export const SKILL_META = {
 export const PLUGIN_META = {
   name: 'mousepeek',
   displayName: 'mousepeek',
-  version: '0.2.0',
+  version: '0.3.0',
   description:
-    'Bounded 3-step code navigation and symbol-diff toolset for AI coding agents: rules-first navigation ' +
-    'protocol plus a Tree-sitter AST + declarative .scm CLI (find start/skeleton/body, peek, refs, changed).',
+    'Bounded 3-step code navigation, structural AST search, and symbol-diff toolset for AI coding agents: ' +
+    'rules-first navigation protocol plus an rg/git-grep + Tree-sitter WASM CLI and stdio MCP server.',
   author: {
     name: 'MouseCastle',
     url: 'https://github.com/MouseCastle'

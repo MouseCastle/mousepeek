@@ -268,6 +268,9 @@ export function collectFiles(root, cfg, { allText = false } = {}) {
 }
 
 const textMemo = new Map();
+export function clearTextMemo() {
+  textMemo.clear();
+}
 export function readText(root, rel) {
   const full = path.join(root, rel);
   if (textMemo.has(full)) return textMemo.get(full);

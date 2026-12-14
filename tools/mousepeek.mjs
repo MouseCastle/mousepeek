@@ -11,6 +11,7 @@
  *   mousepeek peek [--root DIR] [--callers N|--no-callers] [--callees N|--no-callees] [--body-lines N] TARGET...
  *   mousepeek refs [--root DIR] [--path|-p DIR|FILE] [--exclude|-x SUBSTR] [--code-only] [--no-tests|--product-only] [--and] [--regex|-E] [-C|-A|-B N] [-l|--files] [-c|--count] [--defs] [--subclasses BASE] [--kind KINDS] [--limit N] [--substring] [-i|--ignore-case] [WORD...]
  *   mousepeek changed [--root DIR] [--base-ref REF] [--callers N|--no-impact] [--product-only] [--path|-p DIR|FILE] [--exclude|-x SUBSTR]
+ *   mousepeek mcp [--root DIR]
  */
 import fs from 'fs';
 import path from 'path';
@@ -21,6 +22,7 @@ import { cmdFindBody, cmdFindLimits, cmdFindSkeleton, cmdFindStart } from './lib
 import { cmdPeek } from './lib/commands/peek.mjs';
 import { cmdRefs } from './lib/commands/refs.mjs';
 import { cmdChanged } from './lib/commands/changed.mjs';
+import { startMcpServer } from './mcp-server.mjs';
 import { disposeAst } from './_ast.mjs';
 
 function usage() {
@@ -34,7 +36,8 @@ function usage() {
     '  mousepeek find limits [--root DIR] [--session ID]',
     '  mousepeek peek [--root DIR] [--callers N|--no-callers] [--callees N|--no-callees] [--body-lines N] TARGET...',
     '  mousepeek refs [--root DIR] [--path|-p DIR|FILE] [--exclude|-x SUBSTR] [--code-only] [--no-tests|--product-only] [--and] [--regex|-E] [-C|-A|-B N] [-l|--files] [-c|--count] [--defs] [--subclasses BASE] [--kind KINDS] [--limit N] [--substring] [-i] [WORD...]',
-    '  mousepeek changed [--root DIR] [--base-ref REF] [--callers N|--no-impact] [--product-only] [--path|-p DIR|FILE] [--exclude|-x SUBSTR]'
+    '  mousepeek changed [--root DIR] [--base-ref REF] [--callers N|--no-impact] [--product-only] [--path|-p DIR|FILE] [--exclude|-x SUBSTR]',
+    '  mousepeek mcp [--root DIR]'
   ].join('\n'));
 }
 
@@ -136,8 +139,12 @@ async function main() {
   if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
     die(`Target path is not a directory: ${root}`);
   }
-  const cfg = loadConfig(root);
   const [cmd, ...rest] = pos;
+  if (cmd === 'mcp') {
+    startMcpServer({ defaultRoot: root });
+    return;
+  }
+  const cfg = loadConfig(root);
 
   try {
     if (cmd === 'find') {

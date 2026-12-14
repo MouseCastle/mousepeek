@@ -1,7 +1,24 @@
 import { BODY_LINES } from './constants.mjs';
 import { disposeAst } from '../_ast.mjs';
 
+export class MousepeekCliError extends Error {
+  constructor(message, code = 2) {
+    super(message);
+    this.name = 'MousepeekCliError';
+    this.code = code;
+  }
+}
+
+let customDieHandler = null;
+export function setDieHandler(fn) {
+  customDieHandler = typeof fn === 'function' ? fn : null;
+}
+
 export function die(msg, code = 2) {
+  if (customDieHandler) {
+    customDieHandler(msg, code);
+    return;
+  }
   console.error(msg);
   disposeAst();
   process.exit(code);

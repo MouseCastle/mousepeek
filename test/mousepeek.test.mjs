@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { analyzeFile, disposeAst, ensureLanguage, enclosingSymbol } from '../tools/_ast.mjs';
 import { LazyAstCache } from '../tools/lib/cache-state.mjs';
+import { callMcpTool } from '../tools/mcp-server.mjs';
 import { analyzeEvents } from '../eval/analyze-bypasses.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -386,6 +387,121 @@ describe('CLI end-to-end smoke tests on edge-case fixtures', () => {
       assert.match(limOut, /skeleton 1\/2, body 1\/3/);
     } finally {
       fs.rmSync(freshState, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('P2: Persistent stdio MCP server mode', () => {
+  const tmpMcpState = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-mcp-test-'));
+
+  after(() => {
+    fs.rmSync(tmpMcpState, { recursive: true, force: true });
+  });
+
+  it('serves initialize, tools/list, tools/call (NDJSON), and survives tool errors without exiting', async () => {
+    const child = spawn(process.execPath, [CLI_PATH, 'mcp', '--root', FIX_DIR], {
+      env: { ...process.env, MOUSEPEEK_STATE_DIR: tmpMcpState },
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+
+    const requests = [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', id: 2, method: 'ping' },
+      { jsonrpc: '2.0', id: 3, method: 'tools/list' },
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'mousepeek_peek', arguments: { targets: ['AuthService::refresh'] } } },
+      { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'mousepeek_refs', arguments: { subclasses: ['BaseAlgo'] } } },
+      { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'mousepeek_refs', arguments: {} } },
+      { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'mousepeek_skeleton', arguments: { files: ['go_receiver_method.go'], noInline: true, session: 'mcp1' } } }
+    ];
+
+    const stdout = await new Promise((resolve, reject) => {
+      let out = '';
+      let err = '';
+      child.stdout.on('data', d => { out += d.toString('utf8'); });
+      child.stderr.on('data', d => { err += d.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', code => {
+        if (code !== 0) reject(new Error(`MCP exited ${code}: ${err}`));
+        else resolve(out);
+      });
+      child.stdin.write(requests.map(r => JSON.stringify(r)).join('\n') + '\n');
+      child.stdin.end();
+    });
+
+    const responses = stdout.trim().split(/\r?\n/).filter(Boolean).map(l => JSON.parse(l));
+    const byId = new Map(responses.map(r => [r.id, r]));
+
+    assert.equal(byId.get(1)?.result?.serverInfo?.name, 'mousepeek');
+    assert.deepEqual(byId.get(2)?.result, {});
+    const toolNames = byId.get(3)?.result?.tools?.map(t => t.name) || [];
+    assert.deepEqual(toolNames, [
+      'mousepeek_start',
+      'mousepeek_skeleton',
+      'mousepeek_peek',
+      'mousepeek_body',
+      'mousepeek_refs',
+      'mousepeek_changed'
+    ]);
+    assert.match(byId.get(4)?.result?.content?.[0]?.text || '', /AuthService::refresh/);
+    assert.match(byId.get(5)?.result?.content?.[0]?.text || '', /demo::ImplDetector : FastDetector/);
+    assert.equal(byId.get(6)?.result?.isError, true, 'invalid tool args must return isError without crashing server');
+    assert.match(byId.get(7)?.result?.content?.[0]?.text || '', /Server::Handle/);
+  });
+
+  it('supports Content-Length framed JSON-RPC stdio transport', async () => {
+    const mcpBin = path.join(REPO_ROOT, 'tools', 'mcp-server.mjs');
+    const child = spawn(process.execPath, [mcpBin, '--root', FIX_DIR], {
+      env: { ...process.env, MOUSEPEEK_STATE_DIR: tmpMcpState },
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    const frame = (obj) => {
+      const s = JSON.stringify(obj);
+      return `Content-Length: ${Buffer.byteLength(s, 'utf8')}\r\n\r\n${s}`;
+    };
+
+    const rawOut = await new Promise((resolve, reject) => {
+      let out = '';
+      let err = '';
+      child.stdout.on('data', d => { out += d.toString('utf8'); });
+      child.stderr.on('data', d => { err += d.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', code => {
+        if (code !== 0) reject(new Error(`MCP exited ${code}: ${err}`));
+        else resolve(out);
+      });
+      child.stdin.write(
+        frame({ jsonrpc: '2.0', id: 10, method: 'initialize', params: {} }) +
+        frame({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'mousepeek_refs', arguments: { words: ['helper_one'], codeOnly: true, countOnly: true } } })
+      );
+      child.stdin.end();
+    });
+
+    assert.match(rawOut, /Content-Length:\s*\d+/i);
+    assert.match(rawOut, /py_oneline_span\.py:2\s+\[product\]/);
+  });
+
+  it('keeps AST cache warm in memory across calls and immediately reflects file edits on disk', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-mcp-live-'));
+    const prevEnv = process.env.MOUSEPEEK_STATE_DIR;
+    process.env.MOUSEPEEK_STATE_DIR = tmpMcpState;
+    try {
+      const f = path.join(dir, 'sample.py');
+      fs.writeFileSync(f, 'def alpha():\n    return 1\n');
+      const cacheByRoot = new Map();
+
+      const r1 = await callMcpTool('mousepeek_skeleton', { files: ['sample.py'], noInline: true, session: 'edit-check' }, { defaultRoot: dir, cacheByRoot });
+      assert.match(r1, /\balpha\b/);
+      assert.doesNotMatch(r1, /\bbeta_added\b/);
+
+      // Edit file on disk (size changes -> sig invalidates automatically in persistent cache)
+      fs.writeFileSync(f, 'def alpha():\n    return 1\n\ndef beta_added(x):\n    return x + 1\n');
+      const r2 = await callMcpTool('mousepeek_skeleton', { files: ['sample.py'], noInline: true, session: 'edit-check' }, { defaultRoot: dir, cacheByRoot });
+      assert.match(r2, /\bbeta_added\b/);
+    } finally {
+      if (prevEnv === undefined) delete process.env.MOUSEPEEK_STATE_DIR;
+      else process.env.MOUSEPEEK_STATE_DIR = prevEnv;
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });
