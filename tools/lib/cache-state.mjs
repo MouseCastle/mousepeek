@@ -45,10 +45,13 @@ export function saveState(root, state, session = 'default') {
   writeAtomicJson(stateFile(root, session), JSON.stringify(state, null, 2) + '\n');
 }
 
-export function consumeStep(root, step, items, session = 'default') {
-  const state = loadState(root, session);
-  if (!state) return 'Start a search first with `mousepeek find start <word>...`.';
-  const mode = state.mode;
+export function consumeStep(root, step, items, session = 'default', defaultMode = 'base') {
+  let state = loadState(root, session);
+  if (!state) {
+    const mode = MODES[defaultMode] ? defaultMode : 'base';
+    state = { mode, skeleton: 0, body: 0 };
+  }
+  const mode = MODES[state.mode] ? state.mode : 'base';
   const limit = MODES[mode];
   const maxRounds = step === 'skeleton' ? limit.skeletonRounds : limit.bodyRounds;
   if (!items.length) return `No targets passed to ${step}.`;

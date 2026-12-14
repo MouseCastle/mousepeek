@@ -150,8 +150,8 @@ export function cmdFindStart(root, cfg, words, modeOverride, session = 'default'
   }
 }
 
-export async function cmdFindSkeleton(root, files, { noInline = false, session = 'default' } = {}) {
-  const refused = consumeStep(root, 'skeleton', files, session);
+export async function cmdFindSkeleton(root, files, { noInline = false, session = 'default', defaultMode = 'base' } = {}) {
+  const refused = consumeStep(root, 'skeleton', files, session, defaultMode);
   if (refused) die(refused);
 
   const cache = new LazyAstCache(root);
@@ -200,7 +200,7 @@ export async function cmdFindSkeleton(root, files, { noInline = false, session =
 }
 
 export async function cmdFindBody(root, cfg, targets, { session = 'default' } = {}) {
-  const refused = consumeStep(root, 'body', targets, session);
+  const refused = consumeStep(root, 'body', targets, session, cfg?.find?.mode || 'base');
   if (refused) die(refused);
 
   let allFiles = null;

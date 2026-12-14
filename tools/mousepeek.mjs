@@ -9,7 +9,7 @@
  *   mousepeek find body [--root DIR] [--session ID] TARGET...
  *   mousepeek find limits [--root DIR] [--session ID]
  *   mousepeek peek [--root DIR] [--callers N|--no-callers] [--callees N|--no-callees] [--body-lines N] TARGET...
- *   mousepeek refs [--root DIR] [--path|-p DIR|FILE] [--exclude|-x SUBSTR] [--code-only] [--no-tests|--product-only] [--and] [--regex|-E] [--limit N] [--substring] [-i|--ignore-case] WORD...
+ *   mousepeek refs [--root DIR] [--path|-p DIR|FILE] [--exclude|-x SUBSTR] [--code-only] [--no-tests|--product-only] [--and] [--regex|-E] [-C|-A|-B N] [-l|--files] [-c|--count] [--defs] [--subclasses BASE] [--kind KINDS] [--limit N] [--substring] [-i|--ignore-case] [WORD...]
  *   mousepeek changed [--root DIR] [--base-ref REF] [--callers N|--no-impact] [--product-only] [--path|-p DIR|FILE] [--exclude|-x SUBSTR]
  */
 import fs from 'fs';
@@ -33,7 +33,7 @@ function usage() {
     '  mousepeek find body [--root DIR] [--session ID] TARGET...',
     '  mousepeek find limits [--root DIR] [--session ID]',
     '  mousepeek peek [--root DIR] [--callers N|--no-callers] [--callees N|--no-callees] [--body-lines N] TARGET...',
-    '  mousepeek refs [--root DIR] [--path|-p DIR|FILE] [--exclude|-x SUBSTR] [--code-only] [--no-tests|--product-only] [--and] [--regex|-E] [--limit N] [--substring] [-i] WORD...',
+    '  mousepeek refs [--root DIR] [--path|-p DIR|FILE] [--exclude|-x SUBSTR] [--code-only] [--no-tests|--product-only] [--and] [--regex|-E] [-C|-A|-B N] [-l|--files] [-c|--count] [--defs] [--subclasses BASE] [--kind KINDS] [--limit N] [--substring] [-i] [WORD...]',
     '  mousepeek changed [--root DIR] [--base-ref REF] [--callers N|--no-impact] [--product-only] [--path|-p DIR|FILE] [--exclude|-x SUBSTR]'
   ].join('\n'));
 }
@@ -59,12 +59,20 @@ function parseCli(argv) {
     noTests: false,
     andMode: false,
     regex: false,
+    beforeContext: 0,
+    afterContext: 0,
+    filesOnly: false,
+    countOnly: false,
+    defsOnly: false,
+    subclasses: [],
+    kinds: [],
     paths: [],
     excludes: [],
     baseRef: 'HEAD',
     noImpact: false,
     help: false
   };
+  const clampCtx = (raw) => Math.min(10, parseNonNegInt(raw, 0));
   const pos = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -86,6 +94,27 @@ function parseCli(argv) {
     else if (a === '--no-tests' || a === '--product-only') opts.noTests = true;
     else if (a === '--and') opts.andMode = true;
     else if (a === '--regex' || a === '-E') opts.regex = true;
+    else if ((a === '-C' || a === '--context') && i + 1 < argv.length) {
+      const n = clampCtx(argv[++i]);
+      opts.beforeContext = n;
+      opts.afterContext = n;
+    } else if (/^-C\d+$/.test(a)) {
+      const n = clampCtx(a.slice(2));
+      opts.beforeContext = n;
+      opts.afterContext = n;
+    } else if ((a === '-A' || a === '--after-context') && i + 1 < argv.length) {
+      opts.afterContext = clampCtx(argv[++i]);
+    } else if (/^-A\d+$/.test(a)) {
+      opts.afterContext = clampCtx(a.slice(2));
+    } else if ((a === '-B' || a === '--before-context') && i + 1 < argv.length) {
+      opts.beforeContext = clampCtx(argv[++i]);
+    } else if (/^-B\d+$/.test(a)) {
+      opts.beforeContext = clampCtx(a.slice(2));
+    } else if (a === '-l' || a === '--files' || a === '--files-with-matches') opts.filesOnly = true;
+    else if (a === '-c' || a === '--count') opts.countOnly = true;
+    else if (a === '--defs' || a === '--definitions') opts.defsOnly = true;
+    else if ((a === '--subclasses' || a === '--subclass') && i + 1 < argv.length) opts.subclasses.push(argv[++i]);
+    else if (a === '--kind' && i + 1 < argv.length) opts.kinds.push(argv[++i]);
     else if ((a === '--path' || a === '-p') && i + 1 < argv.length) opts.paths.push(argv[++i]);
     else if ((a === '--exclude' || a === '-x') && i + 1 < argv.length) opts.excludes.push(argv[++i]);
     else if (a === '--no-impact') opts.noImpact = true;
@@ -114,7 +143,7 @@ async function main() {
     if (cmd === 'find') {
       const [sub, ...args] = rest;
       if (sub === 'start') cmdFindStart(root, cfg, args, opts.mode, opts.session);
-      else if (sub === 'skeleton') await cmdFindSkeleton(root, args, opts);
+      else if (sub === 'skeleton') await cmdFindSkeleton(root, args, { ...opts, defaultMode: cfg.find.mode });
       else if (sub === 'body') await cmdFindBody(root, cfg, args, opts);
       else if (sub === 'limits') cmdFindLimits(root, cfg, opts);
       else {
@@ -124,7 +153,8 @@ async function main() {
     } else if (cmd === 'peek') {
       await cmdPeek(root, cfg, rest, opts);
     } else if (cmd === 'refs') {
-      if (!rest.length) die('Pass at least one word or pattern to refs.');
+      const hasStructural = opts.defsOnly || opts.subclasses.length > 0 || opts.kinds.length > 0;
+      if (!rest.length && !hasStructural) die('Pass at least one word or pattern to refs (or use --defs / --subclasses / --kind).');
       await cmdRefs(root, cfg, rest, opts);
     } else if (cmd === 'changed') {
       await cmdChanged(root, cfg, opts.baseRef, opts);

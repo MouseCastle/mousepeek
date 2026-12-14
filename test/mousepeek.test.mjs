@@ -309,6 +309,85 @@ describe('CLI end-to-end smoke tests on edge-case fixtures', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('P1: refs supports -C/-A/-B context hunks, -l/--files, and -c/--count summaries', () => {
+    const env = { MOUSEPEEK_STATE_DIR: tmpState };
+
+    const ctxOut = runCli(['refs', '--root', FIX_DIR, '-C2', 'fetchRecord'], env);
+    assert.match(ctxOut, /ts_arrow_generics\.ts-1-/);
+    assert.match(ctxOut, /ts_arrow_generics\.ts:3\s+\[fetchRecord\]/);
+    assert.match(ctxOut, /ts_arrow_generics\.ts-4-/);
+    assert.match(ctxOut, /\n--\n/);
+    assert.match(ctxOut, /ts_arrow_generics\.ts:10\s+\[AuthService::refresh\]/);
+    assert.match(ctxOut, /\[C=2\]/);
+
+    const filesOut = runCli(['refs', '--root', FIX_DIR, '-l', 'helper_one'], env);
+    assert.match(filesOut, /^py_oneline_span\.py$/m);
+    assert.match(filesOut, /\[files\]/);
+
+    const countOut = runCli(['refs', '--root', FIX_DIR, '-c', '--code-only', 'helper_one'], env);
+    assert.match(countOut, /py_oneline_span\.py:2\s+\[product\]/);
+    assert.match(countOut, /\[code-only, count\]/);
+  });
+
+  it('P1: refs --defs, --kind, and transitive + import-alias --subclasses resolve AST hierarchy', () => {
+    const env = { MOUSEPEEK_STATE_DIR: tmpState };
+
+    const defsOut = runCli(['refs', '--root', FIX_DIR, '--defs', '--kind', 'class', 'AuthService'], env);
+    assert.match(defsOut, /ts_arrow_generics\.ts:\d+-\d+\s+\[class\]\s+AuthService : BaseService, IRefreshable/);
+    assert.doesNotMatch(defsOut, /AuthService::refresh/);
+
+    // Same-file 2-hop C++ hierarchy: BaseAlgo -> FastDetector -> ImplDetector
+    const cppSub = runCli(['refs', '--root', FIX_DIR, '--subclasses', 'BaseAlgo'], env);
+    assert.match(cppSub, /demo::FastDetector : BaseAlgo/);
+    assert.match(cppSub, /demo::ImplDetector : FastDetector\s+\(via FastDetector\)/);
+
+    // Rust trait impl discovery via --subclasses
+    const rustSub = runCli(['refs', '--root', FIX_DIR, '--subclasses', 'Handler'], env);
+    assert.match(rustSub, /rust_impl_where_macro\.rs:\d+-\d+\s+\[impl\]\s+Engine/);
+
+    // Cross-file Python transitive + import-alias inheritance (`import Child as BaseChild`)
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-p1-sub-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'base.py'), [
+        'class Compiler:',
+        '    pass',
+        'class InsertCompiler(Compiler):',
+        '    pass',
+        ''
+      ].join('\n'));
+      fs.writeFileSync(path.join(dir, 'backend.py'), [
+        'from base import InsertCompiler as BaseInsertCompiler',
+        'class InsertCompiler(BaseInsertCompiler):',
+        '    def run(self):',
+        '        return 1',
+        ''
+      ].join('\n'));
+
+      const subOut = runCli(['refs', '--root', dir, '--subclasses', 'Compiler'], env);
+      assert.match(subOut, /base\.py:3-4\s+\[class\]\s+InsertCompiler : Compiler/);
+      assert.match(subOut, /backend\.py:2-4\s+\[class\]\s+InsertCompiler : BaseInsertCompiler\s+\(via InsertCompiler\)/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('P1: find skeleton and find body lazy-init a base session without prior find start', () => {
+    const freshState = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-p1-lazy-'));
+    const env = { MOUSEPEEK_STATE_DIR: freshState };
+    try {
+      const skelOut = runCli(['find', 'skeleton', '--root', FIX_DIR, '--session', 'direct', '--no-inline', 'ts_arrow_generics.ts'], env);
+      assert.match(skelOut, /AuthService::refresh/);
+
+      const bodyOut = runCli(['find', 'body', '--root', FIX_DIR, '--session', 'direct', 'ts_arrow_generics.ts::AuthService::refresh'], env);
+      assert.match(bodyOut, /fetchRecord<string>\(token\)/);
+
+      const limOut = runCli(['find', 'limits', '--root', FIX_DIR, '--session', 'direct'], env);
+      assert.match(limOut, /skeleton 1\/2, body 1\/3/);
+    } finally {
+      fs.rmSync(freshState, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Offline 4-way BypassGuard analyzer', () => {
