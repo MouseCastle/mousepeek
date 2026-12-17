@@ -133,13 +133,17 @@ export function parseSimpleToml(text) {
 }
 
 export function loadConfig(root) {
-  const cfgPath = path.join(root, '.mousepeek.toml');
-  const cfg = fs.existsSync(cfgPath) ? parseSimpleToml(fs.readFileSync(cfgPath, 'utf8')) : {};
+  const cfgPath = ['.mousepeek.toml', 'mousepeek.toml']
+    .map(name => path.join(root, name))
+    .find(p => fs.existsSync(p));
+  const cfg = cfgPath ? parseSimpleToml(fs.readFileSync(cfgPath, 'utf8')) : {};
   cfg.find ||= {};
   cfg.find.mode ||= 'base';
   cfg.classify ||= {};
   cfg.classify.exclude ||= [];
   cfg.classify.test ||= [...DEFAULT_TEST_GLOBS];
+  cfg.callees ||= {};
+  cfg.callees.sink_patterns = Array.isArray(cfg.callees.sink_patterns) ? cfg.callees.sink_patterns : [];
   return cfg;
 }
 

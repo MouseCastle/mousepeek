@@ -1,6 +1,6 @@
 {
   "name": "mousepeek",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Bounded 3-step code navigation, structural AST search, and symbol-diff CLI + MCP server for AI coding agents — rg/git-grep Stage-1 + Tree-sitter WASM AST.",
   "type": "module",
   "license": "MIT",

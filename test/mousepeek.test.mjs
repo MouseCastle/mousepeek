@@ -951,4 +951,46 @@ describe('Indirect dispatch, FFI/macro registration & dynamic callees (v0.4.0)',
       fs.rmSync(tmpState, { recursive: true, force: true });
     }
   });
+
+  it('v0.5.2 zero-hardcoding guard & custom [callees] sink_patterns in mousepeek.toml', () => {
+    const symSrc = fs.readFileSync(path.join(REPO_ROOT, 'tools', 'lib', 'symbols.mjs'), 'utf8');
+    const forbiddenRe = /\b(?:GGML_|TORCH_|AT_|SPDLOG_|TRACY_|PYBIND11_|wandb|spdlog|summary_writer)\w*/i;
+    const hit = symSrc.match(forbiddenRe);
+    assert.equal(hit, null, `tools/lib/symbols.mjs must contain ZERO hardcoded third-party framework prefixes, found: ${hit?.[0]}`);
+
+    // Verify optional [callees] sink_patterns in mousepeek.toml filters project-custom void sinks
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-v052-toml-'));
+    const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-v052-st-'));
+    try {
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'mousepeek.toml'), [
+        '[callees]',
+        'sink_patterns = ["^emit_custom_span$", "^telemetry_"]'
+      ].join('\n'));
+      fs.writeFileSync(path.join(dir, 'src', 'ops.cpp'), [
+        'void emit_custom_span(const char* s) { (void)s; }',
+        'void telemetry_counter(int n) { (void)n; }',
+        'float compute_core(float x) { return x * 2.0f; }',
+        'float run_work(float x) {',
+        '  emit_custom_span("begin");',
+        '  telemetry_counter(1);',
+        '  return compute_core(x);',
+        '}',
+        ''
+      ].join('\n'));
+
+      const defOut = runCli(['peek', 'run_work', '--root', dir], { MOUSEPEEK_STATE_DIR: tmpState });
+      assert.match(defOut, /# filtered-sinks: 2 logging\/assert calls hidden/);
+      assert.match(defOut, /compute_core\s+\(src\/ops\.cpp:/);
+      assert.doesNotMatch(defOut, /emit_custom_span\s+\(src\/ops\.cpp:/);
+      assert.doesNotMatch(defOut, /telemetry_counter\s+\(src\/ops\.cpp:/);
+
+      const allOut = runCli(['peek', 'run_work', '--all-callees', '--root', dir], { MOUSEPEEK_STATE_DIR: tmpState });
+      assert.match(allOut, /emit_custom_span[^\n]*\[obs\]/);
+      assert.match(allOut, /telemetry_counter[^\n]*\[obs\]/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(tmpState, { recursive: true, force: true });
+    }
+  });
 });

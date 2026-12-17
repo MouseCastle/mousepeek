@@ -118,12 +118,43 @@ export async function resolveSymbolTargets(root, cfg, item, allFiles, cache) {
 
 const CALLEE_TIER_RANK = { spine: 0, state: 1, obs: 2 };
 
-const ASSERT_OUTER_RE = /^(?:GGML_ASSERT\w*|TORCH_CHECK\w*|TORCH_INTERNAL_ASSERT\w*|AT_ASSERT\w*|DCHECK\w*|CHECK_[A-Z0-9_]+|assert\w*)$/;
-const OBS_CALLEE_NAME_RE = /^(?:GGML_ASSERT\w*|TORCH_CHECK\w*|TORCH_INTERNAL_ASSERT\w*|AT_ASSERT\w*|DCHECK\w*|CHECK_[A-Z0-9_]+|NVTX_[A-Z0-9_]+|nvtx_[a-z0-9_]+|nvtxRange\w*|SPDLOG_[A-Z0-9_]+|LOG_[A-Z0-9_]+|TRACY_[A-Z0-9_]+|log_(?:trace|debug|info|warn|warning|error|fatal|msg|event|err|line|metric|stats)\b|print\w*|dump_debug\w*|record_metric\w*|assert\w*)$/;
-const OBS_RECEIVER_RE = /\b(?:logger|logging|console|spdlog|nvtx|wandb|summary_writer)\s*(?:\.|->|::)\s*([A-Za-z_]\w*)\s*\(/i;
+// 1. Language built-ins & stdlib observability / assertion primitives (ZERO third-party framework names)
+const STDLIB_OBS_NAME_RE = /^(?:assert|static_assert|print|printf|fprintf|vprintf|snprintf|puts|fputs|perror|dump_debug\w*|record_metric\w*)$/;
+const STDLIB_OBS_QUALIFIED_RE = /\b(?:logging|warnings|traceback|console|std::(?:cout|cerr|clog|println))\b/;
+
+// 2. Library-agnostic UPPER_SNAKE_CASE assertion / logging / tracing / profiling macro morphology
+const ASSERT_MACRO_RE = /^(?:assert|static_assert|[A-Z][A-Z0-9_]*_(?:ASSERT|CHECK)(?:_[A-Z0-9]+)*|(?:ASSERT|CHECK)_[A-Z0-9_]+|CHECK)$/;
+const OBS_MACRO_NAME_RE = /^(?:[A-Z][A-Z0-9_]*_(?:ASSERT|CHECK|LOG|TRACE|WARN|ERROR|FATAL|RANGE|ZONE|PROFILE|METRIC)(?:_[A-Z0-9]+)*|(?:ASSERT|CHECK|LOG|TRACE|WARN|ERROR|FATAL)_[A-Z0-9_]+|CHECK)$/;
+
+// 3. Library-agnostic void dead-end logger receiver/method morphology
+const OBS_RECEIVER_RE = /(?:^|[^A-Za-z0-9_])(?:[A-Za-z_]\w*_)?(?:log|logger|logging|console|tracer|telemetry|profiler)\s*(?:\.|->|::)\s*([A-Za-z_]\w*)\s*\(/i;
+const OBS_VOID_METHOD_RE = /(?:\.|->|::)\s*(trace|debug|info|warn|warning|error|fatal|critical|log_(?:trace|debug|info|warn|warning|error|fatal|msg|event|err|line|metric|stats))\s*\(/;
+const OBS_LOG_FUNC_RE = /^log_(?:trace|debug|info|warn|warning|error|fatal|msg|event|err|line|metric|stats)$/;
+
 const STATE_CALLEE_NAME_RE = /(?:save|store|stash|append|push|record|archive)_(?:frame|cache|history|snapshot|ring|kv)/i;
 const STATE_RECEIVER_RE = /(?:^|[^A-Za-z0-9_])(?:[A-Za-z_]\w*_)?(?:cache|history|archive|ring|frame_buf|frames|replay)\s*(?:\.|->)\s*([A-Za-z_]\w*)\s*\(/i;
 const GUARD_COND_FLAG_RE = /(?:^|[^A-Za-z0-9])(?:debug|trace|dump|verbose|profile|isEnabledFor|__debug__|kDebug|g_debug|enable_dump)(?:$|[^A-Za-z0-9])|\b[A-Za-z_]\w*\s*%\s*[A-Za-z0-9_]+|&\s*(?:0x[0-9a-f]+|\d+)\s*\)?\s*==\s*0/i;
+
+function compileCustomSinkPatterns(patterns = []) {
+  const out = [];
+  for (const raw of (Array.isArray(patterns) ? patterns : [])) {
+    const s = String(raw || '').trim();
+    if (!s) continue;
+    try {
+      out.push(new RegExp(s));
+    } catch {
+      out.push(new RegExp(`^${escapeRegExp(s)}$`));
+    }
+  }
+  return out;
+}
+
+function isObsName(name, customSinkRes = []) {
+  if (STDLIB_OBS_NAME_RE.test(name) || OBS_MACRO_NAME_RE.test(name) || OBS_LOG_FUNC_RE.test(name)) {
+    return true;
+  }
+  return customSinkRes.some(re => re.test(name));
+}
 
 function findClosingParenOnLine(line, openIdx) {
   let depth = 0;
@@ -257,7 +288,7 @@ function scanCalleeGuardLines(rawLines, codeLines, startLine, endLine) {
 
 function isInsideAssertionContext(code, before, callName) {
   if (/^assert\b/.test(code)) return true;
-  // Walk backwards across `before` to find any unclosed enclosing call name (e.g. `GGML_ASSERT(compute_checksum(f) > 0)`)
+  // Walk backwards across `before` to find any unclosed enclosing assertion call (e.g. `MY_ASSERT(compute_checksum(f) > 0)`)
   let depth = 0;
   for (let i = before.length - 1; i >= 0; i--) {
     const ch = before[i];
@@ -268,7 +299,7 @@ function isInsideAssertionContext(code, before, callName) {
       } else {
         const head = before.slice(0, i).trimEnd();
         const nm = head.match(/([A-Za-z_]\w*)$/);
-        if (nm && nm[1] !== callName && ASSERT_OUTER_RE.test(nm[1])) {
+        if (nm && nm[1] !== callName && ASSERT_MACRO_RE.test(nm[1])) {
           return true;
         }
       }
@@ -277,7 +308,7 @@ function isInsideAssertionContext(code, before, callName) {
   return false;
 }
 
-function classifyCalleeSite(callName, lnText, lnNo, { preprocDebugLines, guardedBlockLines }) {
+function classifyCalleeSite(callName, lnText, lnNo, { preprocDebugLines, guardedBlockLines, customSinkRes = [] }) {
   const esc = escapeRegExp(callName);
   const code = String(lnText || '').trim();
 
@@ -286,7 +317,7 @@ function classifyCalleeSite(callName, lnText, lnNo, { preprocDebugLines, guarded
   const before = callIdx > 0 ? code.slice(0, callIdx) : '';
   const beforeTrim = before.trim();
 
-  // Calls nested inside assertion arguments (`GGML_ASSERT(fn() > 0)`, `TORCH_CHECK(...)`, `assert fn() > 0`) are obs sinks
+  // Calls nested inside assertion arguments (`*_ASSERT(fn() > 0)`, `*_CHECK(...)`, `assert fn() > 0`) are obs sinks
   if (isInsideAssertionContext(code, before, callName)) {
     return 'obs';
   }
@@ -297,7 +328,7 @@ function classifyCalleeSite(callName, lnText, lnNo, { preprocDebugLines, guarded
   let passedToNonObsOuter = false;
   if (callIdx > 0 && !isAssignedOrReturned) {
     const outerM = before.match(/\b([A-Za-z_]\w*)\s*\([^()]*$/);
-    if (outerM && !OBS_CALLEE_NAME_RE.test(outerM[1]) && !OBS_RECEIVER_RE.test(before)) {
+    if (outerM && !isObsName(outerM[1], customSinkRes) && !OBS_RECEIVER_RE.test(before) && !STDLIB_OBS_QUALIFIED_RE.test(before)) {
       passedToNonObsOuter = true;
     }
   }
@@ -307,7 +338,9 @@ function classifyCalleeSite(callName, lnText, lnNo, { preprocDebugLines, guarded
   if (!returnUsed) {
     const obsRecvM = code.match(OBS_RECEIVER_RE);
     const isObsByReceiver = Boolean(obsRecvM && obsRecvM[1] === callName);
-    if (OBS_CALLEE_NAME_RE.test(callName) || isObsByReceiver) {
+    const obsVoidMethodM = code.match(OBS_VOID_METHOD_RE);
+    const isObsByVoidMethod = Boolean(obsVoidMethodM && obsVoidMethodM[1] === callName);
+    if (isObsName(callName, customSinkRes) || isObsByReceiver || isObsByVoidMethod) {
       return 'obs';
     }
     if (preprocDebugLines.has(lnNo) || guardedBlockLines.has(lnNo)) {
@@ -339,7 +372,10 @@ export async function resolveAstCallees(root, cfg, defRel, sym, fileAnalysis, al
   const rawText = readText(root, defRel) || '';
   const rawLines = rawText.split(/\r?\n/);
   const codeLines = Array.isArray(fileAnalysis.codeLines) ? fileAnalysis.codeLines : rawLines;
-  const guards = scanCalleeGuardLines(rawLines, codeLines, sym.line, sym.end_line);
+  const guards = {
+    ...scanCalleeGuardLines(rawLines, codeLines, sym.line, sym.end_line),
+    customSinkRes: compileCustomSinkPatterns(cfg?.callees?.sink_patterns)
+  };
 
   const metaByName = new Map();
   for (const c of rawCalls) {
@@ -554,7 +590,12 @@ export function classifyCallerUsage(lnText, cleanedText, symName) {
   }
 
   const raw = lnText || '';
-  if (/\bm\.(?:def|impl)\s*\(|\bTORCH_FN\s*\(|\bPYBIND11_|\bTORCH_LIBRARY(?:_IMPL|_FRAGMENT)?\b|\bnapi_|#\[pyfunction\]|\bextern\s+"C"/.test(raw)) {
+  if (
+    /\bextern\s+"C"/.test(raw) ||
+    /#\[(?:pyfunction|pymethods|wasm_bindgen|no_mangle)\b/.test(raw) ||
+    /\b[A-Za-z_]\w*\.(?:def|impl|def_static|def_readwrite|def_property)\s*\(/.test(raw) ||
+    /\b[A-Z][A-Z0-9_]*_(?:MODULE|LIBRARY|LIBRARY_IMPL|LIBRARY_FRAGMENT|BIND\w*|EXPORT\w*|FN)\s*\(/.test(raw)
+  ) {
     return { kind: 'indirect', tag: '[ffi-bind]' };
   }
   const macroRegRe = new RegExp(`\\b[A-Z][A-Z0-9_]{2,}\\s*\\([^;]*\\b${esc}\\b`);
@@ -641,7 +682,7 @@ export function detectDynamicDispatchCalls(bodyLines, codeLinesSlice, langKey, e
           add(expr);
         }
       }
-      // 5. PyTorch ATen stub dispatch: `add_stub(device_type, ...)`
+      // 5. Runtime dispatch stub call: `add_stub(device_type, ...)`
       const stubRe = /\b([A-Za-z_]\w*_stub)\s*\(/g;
       while (found.length < 3 && (m = stubRe.exec(ln)) !== null) {
         add(m[1]);
