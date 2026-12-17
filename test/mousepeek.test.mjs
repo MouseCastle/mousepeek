@@ -720,4 +720,77 @@ describe('Indirect dispatch, FFI/macro registration & dynamic callees (v0.4.0)',
       fs.rmSync(tmpState, { recursive: true, force: true });
     }
   });
+
+  it('v0.4.1 micro-fix: excludes header prototypes/sibling defs, tags C casts & m.impl, and detects chained dynamic-callees', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-v041-'));
+    const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-v041-st-'));
+    try {
+      fs.mkdirSync(path.join(dir, 'src', 'arch', 'x86'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'src', 'quants.h'), [
+        '#pragma once',
+        'void quantize_row_q4_K(const float* x, void* y, int k);',
+        'void dequantize_row_q4_K(const void* x, float* y, int k);',
+        ''
+      ].join('\n'));
+      fs.writeFileSync(path.join(dir, 'src', 'quants.c'), [
+        '#include "quants.h"',
+        'void quantize_row_q4_K(const float* x, void* y, int k) {',
+        '  (void)x; (void)y; (void)k;',
+        '}',
+        'void dequantize_row_q4_K(const void* x, float* y, int k) {',
+        '  (void)x; (void)y; (void)k;',
+        '}',
+        ''
+      ].join('\n'));
+      // Sibling arch-specific definition (must NOT be counted as a direct caller!)
+      fs.writeFileSync(path.join(dir, 'src', 'arch', 'x86', 'quants.c'), [
+        '#include "../../quants.h"',
+        'void quantize_row_q4_K(const float* x, void* y, int k) {',
+        '  (void)x; (void)y; (void)k;',
+        '}',
+        ''
+      ].join('\n'));
+      // C-cast table registration + multiline TORCH_LIBRARY_IMPL m.impl + chained dynamic callees
+      fs.writeFileSync(path.join(dir, 'src', 'registry.cpp'), [
+        '#include "quants.h"',
+        'typedef void (*ggml_to_float_t)(const void*, float*, int);',
+        'struct traits_entry { ggml_to_float_t to_float; void (*from_float_ref)(const float*, void*, int); };',
+        'static const traits_entry TYPE_TABLE[] = {',
+        '  {',
+        '    .to_float = (ggml_to_float_t) dequantize_row_q4_K,',
+        '    .from_float_ref = quantize_row_q4_K,',
+        '  }',
+        '};',
+        'void register_torch(auto& m) {',
+        '  m.impl("quantize_q4_K", TORCH_FN(quantize_row_q4_K));',
+        '}',
+        'size_t run_dispatch(const traits_entry* type_traits, const traits_entry* (*fn)(void), auto* buft, const void* x, float* y, int k) {',
+        '  type_traits->to_float(x, y, k);',
+        '  fn()->from_float_ref(y, (void*)x, k);',
+        '  return buft->iface.get_alloc_size(buft, k);',
+        '}',
+        ''
+      ].join('\n'));
+
+      const qOut = runCli(['peek', 'src/quants.c::quantize_row_q4_K', '--root', dir], { MOUSEPEEK_STATE_DIR: tmpState });
+      // Must NOT count quants.h prototype or arch/x86/quants.c sibling definition as direct callers!
+      assert.match(qOut, /callers product 2 \(direct 0, indirect 2\)/);
+      assert.match(qOut, /\[table-ref\]/);
+      assert.match(qOut, /\[ffi-bind\]/);
+      assert.doesNotMatch(qOut, /quants\.h:2/);
+      assert.doesNotMatch(qOut, /arch\/x86\/quants\.c/);
+
+      const dqOut = runCli(['peek', 'src/quants.c::dequantize_row_q4_K', '--root', dir], { MOUSEPEEK_STATE_DIR: tmpState });
+      assert.match(dqOut, /callers product 1 \(direct 0, indirect 1\)/);
+      assert.match(dqOut, /\[table-ref\]/);
+
+      const dynOut = runCli(['peek', 'run_dispatch', '--root', dir], { MOUSEPEEK_STATE_DIR: tmpState });
+      assert.match(dynOut, /# dynamic-callees:.*type_traits->to_float/);
+      assert.match(dynOut, /# dynamic-callees:.*fn\(\)->from_float_ref/);
+      assert.match(dynOut, /# dynamic-callees:.*buft->iface\.get_alloc_size/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(tmpState, { recursive: true, force: true });
+    }
+  });
 });

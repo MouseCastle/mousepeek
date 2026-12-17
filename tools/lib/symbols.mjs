@@ -228,8 +228,37 @@ const DYNAMIC_DISPATCH_IGNORE_METHODS = new Set([
   'push', 'pop', 'top', 'append', 'substr', 'compare', 'close', 'flush', 'eof', 'good', 'fail'
 ]);
 
-const DISPATCH_RECEIVER_RE = /^(?:traits|vtable|vtbl|ops|op_table|dispatch|impl|backend|hooks|callbacks|handlers|fn_table|funcs|kernel_ops|device_ops|driver|ctx|engine|tbl|table)/i;
-const DISPATCH_MEMBER_RE = /(?:dot|mul|gemm|gemv|mat|run|exec|call|apply|dispatch|eval|step|forward|backward|kernel|op|fn|func|cb|callback|handler|invoke|process|compute|decode|encode|quant|dequant|norm|attn|proj)/i;
+const DISPATCH_RECEIVER_RE = /(?:^|_)(?:traits|vtable|vtbl|ops|op_table|iface|dispatch|impl|backend|hooks|callbacks|handlers|fn_table|funcs|kernel_ops|device_ops|driver|ctx|engine|tbl|table|buft)\b/i;
+const DISPATCH_MEMBER_RE = /(?:dot|mul|gemm|gemv|mat|run|exec|call|apply|dispatch|eval|step|forward|backward|kernel|op|fn|func|cb|callback|handler|invoke|process|compute|decode|encode|quant|dequant|norm|attn|proj|to_float|from_float|alloc|get_alloc_size|set_tensor|cpy_tensor)/i;
+
+/**
+ * Return true if `lnNo` is itself a sibling definition of `symName` (in `fileSyms`) or a
+ * C/C++ prototype declaration line (e.g. header `void quantize_row_q4_K(...);`), so it is
+ * never falsely counted as a `direct` caller.
+ */
+function isFunctionDeclOrSiblingDef(lnText, cleanedText, symName, fileSyms, lnNo) {
+  if (Array.isArray(fileSyms) && fileSyms.some(s => s.name === symName && s.line === lnNo)) {
+    return true;
+  }
+  const code = String(cleanedText || lnText || '').trim();
+  if (!code) return false;
+  if (/^(?:return|if|while|for|switch|else|delete|throw|goto|case|typedef|using)\b/.test(code)) {
+    return false;
+  }
+  const symIdx = code.search(new RegExp(`\\b${escapeRegExp(symName)}\\b`));
+  if (symIdx <= 0) return false;
+  const before = code.slice(0, symIdx);
+  if (/[=?:(,!|&+\-*/%^~]/.test(before.replace(/[*&]/g, ''))) {
+    return false;
+  }
+  const esc = escapeRegExp(symName);
+  const protoRe = new RegExp(
+    `^(?:(?:extern\\s+"C"\\s+|static|inline|__inline|__forceinline|virtual|explicit|constexpr|consteval|friend|const|volatile|unsigned|signed|struct|enum|class|typename|[A-Z][A-Z0-9_]*_API|[A-Z][A-Z0-9_]*_EXPORT)\\s+)*` +
+    `(?:[A-Za-z_][\\w:<>]*\\s*(?:[*&]+\\s*|\\s+))+(?:[A-Za-z_]\\w*::)?${esc}\\s*\\(`
+  );
+  if (!protoRe.test(code)) return false;
+  return /\)\s*(?:const|noexcept|override|final|=\s*0|=\s*default|=\s*delete)*\s*(?:;|\{)?\s*$/.test(code) || /,\s*$/.test(code);
+}
 
 /**
  * Classify whether a non-definition line referencing `symName` is a direct call or an
@@ -244,18 +273,18 @@ export function classifyCallerUsage(lnText, cleanedText, symName) {
   }
 
   const raw = lnText || '';
-  if (/\bm\.def\s*\(|\bPYBIND11_|\bTORCH_LIBRARY(?:_IMPL|_FRAGMENT)?\b|\bnapi_|#\[pyfunction\]|\bextern\s+"C"/.test(raw)) {
+  if (/\bm\.(?:def|impl)\s*\(|\bTORCH_FN\s*\(|\bPYBIND11_|\bTORCH_LIBRARY(?:_IMPL|_FRAGMENT)?\b|\bnapi_|#\[pyfunction\]|\bextern\s+"C"/.test(raw)) {
     return { kind: 'indirect', tag: '[ffi-bind]' };
   }
   const macroRegRe = new RegExp(`\\b[A-Z][A-Z0-9_]{2,}\\s*\\([^;]*\\b${esc}\\b`);
   if (macroRegRe.test(raw)) {
     return { kind: 'indirect', tag: '[macro-reg]' };
   }
-  const desigInitRe = new RegExp(`\\.[A-Za-z_]\\w*\\s*=\\s*&?(?:[\\w:]+::)?${esc}\\b`);
+  const desigInitRe = new RegExp(`\\.[A-Za-z_]\\w*\\s*=\\s*(?:\\(\\s*[^()\\n]+\\)\\s*)*&?(?:[\\w:]+::)?${esc}\\b`);
   const mapAssignRe = new RegExp(`\\[\\s*['"][^'"]+['"]\\s*\\]\\s*=\\s*(?:[\\w.]+\\.)?${esc}\\b`);
   const dictValRe = new RegExp(`['"][^'"]+['"]\\s*:\\s*(?:[\\w.]+\\.)?${esc}\\b`);
   const addrOfRe = new RegExp(`&\\s*(?:[\\w:]+::)?${esc}\\b`);
-  const braceInitRe = new RegExp(`[{,]\\s*&?(?:[\\w:]+::)?${esc}\\s*[,}]`);
+  const braceInitRe = new RegExp(`[{,]\\s*(?:\\(\\s*[^()\\n]+\\)\\s*)*&?(?:[\\w:]+::)?${esc}\\s*[,}]`);
   if (desigInitRe.test(raw) || mapAssignRe.test(raw) || dictValRe.test(raw) || addrOfRe.test(raw) || braceInitRe.test(raw)) {
     return { kind: 'indirect', tag: '[table-ref]' };
   }
@@ -283,8 +312,17 @@ export function detectDynamicDispatchCalls(bodyLines, codeLinesSlice, langKey, e
   const isPyJs = langKey === 'python' || langKey === 'javascript' || langKey === 'typescript' || langKey === 'tsx';
   const isRustGo = langKey === 'rust' || langKey === 'go';
 
+  // For C/C++ functions with a body `{`, skip signature parameter declarations (e.g. `void (*fn)(void)`)
+  let inBody = !(isCpp && scanLines.some(l => (l || '').includes('{')));
+
   for (let i = 0; i < scanLines.length && found.length < 3; i++) {
-    const ln = scanLines[i] || '';
+    let ln = scanLines[i] || '';
+    if (!inBody) {
+      const braceIdx = ln.indexOf('{');
+      if (braceIdx < 0) continue;
+      inBody = true;
+      ln = ln.slice(braceIdx + 1);
+    }
     if (!ln.trim()) continue;
 
     if (isCpp) {
@@ -300,16 +338,29 @@ export function detectDynamicDispatchCalls(bodyLines, codeLinesSlice, langKey, e
       while (found.length < 3 && (m = tblRe.exec(ln)) !== null) {
         add(m[1].replace(/\s*([.\->]+)\s*/g, '$1'));
       }
-      // 3. Struct/traits/vtable pointer member call: `traits->vec_dot(...)`
-      const ptrMemRe = /\b([A-Za-z_]\w*)->([A-Za-z_]\w*)\s*\(/g;
+      // 3. Call-returned pointer dispatch: `fn()->from_float_ref(...)`, `get_traits(t)->to_float(...)`
+      const callPtrRe = /\b([A-Za-z_]\w*\s*\([^()\n]*\)\s*->\s*[A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)*)\s*\(/g;
+      while (found.length < 3 && (m = callPtrRe.exec(ln)) !== null) {
+        const expr = m[1].replace(/\s*(->|\.)\s*/g, '$1');
+        const lastMem = expr.split(/->|\./).pop();
+        if (CALL_IGNORE.has(lastMem) || DYNAMIC_DISPATCH_IGNORE_METHODS.has(lastMem)) continue;
+        add(expr);
+      }
+      // 4. Struct/traits/vtable pointer or chained member call: `type_traits->to_float(...)`, `buft->iface.get_alloc_size(...)`
+      const ptrMemRe = /\b([A-Za-z_]\w*(?:->|\.)[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)*)\s*\(/g;
       while (found.length < 3 && (m = ptrMemRe.exec(ln)) !== null) {
-        const [, recv, mem] = m;
-        if (recv === 'this' || CALL_IGNORE.has(mem) || DYNAMIC_DISPATCH_IGNORE_METHODS.has(mem)) continue;
-        if (DISPATCH_RECEIVER_RE.test(recv) || DISPATCH_MEMBER_RE.test(mem)) {
-          add(`${recv}->${mem}`);
+        const expr = m[1];
+        if (!expr.includes('->') && !/\.(?:iface|ops|vtbl|vtable|traits)\./i.test(expr)) continue;
+        const parts = expr.split(/->|\./);
+        const rootRecv = parts[0];
+        const mem = parts[parts.length - 1];
+        const intermediates = parts.slice(0, -1);
+        if (rootRecv === 'this' || CALL_IGNORE.has(mem) || DYNAMIC_DISPATCH_IGNORE_METHODS.has(mem)) continue;
+        if (intermediates.some(p => DISPATCH_RECEIVER_RE.test(p)) || DISPATCH_MEMBER_RE.test(mem)) {
+          add(expr);
         }
       }
-      // 4. PyTorch ATen stub dispatch: `add_stub(device_type, ...)`
+      // 5. PyTorch ATen stub dispatch: `add_stub(device_type, ...)`
       const stubRe = /\b([A-Za-z_]\w*_stub)\s*\(/g;
       while (found.length < 3 && (m = stubRe.exec(ln)) !== null) {
         add(m[1]);
@@ -442,6 +493,9 @@ export async function collectTargetedAstCallers(
 
     const bucketArr = cls === 'doc' ? docCallers : cls === 'test' ? testCallers : productCallers;
     for (const [lnNo, lnText, cleaned] of hitLines) {
+      if (hasAst && isFunctionDeclOrSiblingDef(lnText, cleaned, sym.name, fileSyms, lnNo)) {
+        continue;
+      }
       totalHits++;
       const owner = fileSyms ? (enclosingSymbol(fileSyms, lnNo) || '(top-level)') : '(lexical)';
       const usage = hasAst ? classifyCallerUsage(lnText, cleaned, sym.name) : { kind: 'direct', tag: null };

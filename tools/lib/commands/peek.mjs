@@ -211,7 +211,7 @@ export async function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallee
           }
           const hiddenCallers = callers.uniqueTotal - callerSliced.kept.length;
           const moreCallers = hiddenCallers > 0 ? `, +${hiddenCallers} hidden` : '';
-          const prodBreakdown = callers.indirectCount > 0
+          const prodBreakdown = (callers.productIndirectCount || 0) > 0
             ? ` (direct ${callers.productDirectCount}, indirect ${callers.productIndirectCount})`
             : '';
           pushLine(
