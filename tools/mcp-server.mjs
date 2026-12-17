@@ -20,7 +20,7 @@ import { cmdRefs } from './lib/commands/refs.mjs';
 import { cmdChanged } from './lib/commands/changed.mjs';
 import { disposeAst } from './_ast.mjs';
 
-const SERVER_VERSION = '0.4.0';
+const SERVER_VERSION = '0.5.1';
 
 export const MCP_TOOLS = [
   {

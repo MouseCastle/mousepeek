@@ -26,7 +26,7 @@ export const SKILL_META = {
 export const PLUGIN_META = {
   name: 'mousepeek',
   displayName: 'mousepeek',
-  version: '0.5.0',
+  version: '0.5.1',
   description:
     'Bounded 3-step code navigation, structural AST search, and symbol-diff toolset for AI coding agents: ' +
     'rules-first navigation protocol plus an rg/git-grep + Tree-sitter WASM CLI and stdio MCP server.',

@@ -872,4 +872,83 @@ describe('Indirect dispatch, FFI/macro registration & dynamic callees (v0.4.0)',
       fs.rmSync(tmpState, { recursive: true, force: true });
     }
   });
+
+  it('v0.5.1 micro-hardening: keeps math log_softmax, fixes single-line/Allman if guards, demotes GGML_ASSERT(fn()), recognizes int h=fn(), and filters forward prototypes', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-v051-'));
+    const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-v051-st-'));
+    try {
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      // Header forward prototypes (must NOT cause `(ambiguous 2)` against real definitions!)
+      fs.writeFileSync(path.join(dir, 'src', 'ops.h'), [
+        '#pragma once',
+        'float log_softmax(float x);',
+        'void apply_residual(float* buf);',
+        'int compute_hash(float x);',
+        'int compute_checksum(float x);',
+        'void trace_stats(int step);',
+        'void dump_allman(int step);',
+        ''
+      ].join('\n'));
+      fs.writeFileSync(path.join(dir, 'src', 'ops.cpp'), [
+        '#include "ops.h"',
+        'float log_softmax(float x) {',
+        '  return x - 0.5f;',
+        '}',
+        'void apply_residual(float* buf) {',
+        '  *buf += 1.0f;',
+        '}',
+        'int compute_hash(float x) {',
+        '  return (int)x;',
+        '}',
+        'int compute_checksum(float x) {',
+        '  return (int)(x * 10.0f);',
+        '}',
+        'void trace_stats(int step) {',
+        '  (void)step;',
+        '}',
+        'void dump_allman(int step) {',
+        '  (void)step;',
+        '}',
+        ''
+      ].join('\n'));
+      fs.writeFileSync(path.join(dir, 'src', 'main.cpp'), [
+        '#include "ops.h"',
+        'float forward_v051(float* buf, int step, bool debug) {',
+        '  if (step % 100 == 0) trace_stats(step);',
+        '  apply_residual(buf);',
+        '  if (debug)',
+        '  {',
+        '    dump_allman(step);',
+        '  }',
+        '  GGML_ASSERT(compute_checksum(*buf) > 0);',
+        '  int h=compute_hash(*buf);',
+        '  float y = log_softmax(*buf + (float)h);',
+        '  return y;',
+        '}',
+        ''
+      ].join('\n'));
+
+      const out = runCli(['peek', 'forward_v051', '--root', dir], { MOUSEPEEK_STATE_DIR: tmpState });
+      const calleeSec = out.split('### 1-hop callees')[1].split('# filtered-sinks:')[0];
+      // Must keep apply_residual, compute_hash (no-space `int h=`), and log_softmax as EXACT spine callees (not ambiguous!)
+      assert.match(calleeSec, /apply_residual\s+\(src\/ops\.cpp:/);
+      assert.match(calleeSec, /compute_hash\s+\(src\/ops\.cpp:/);
+      assert.match(calleeSec, /log_softmax\s+\(src\/ops\.cpp:/);
+      assert.doesNotMatch(calleeSec, /ambiguous/);
+      // Must hide trace_stats (single-line if), dump_allman (Allman brace), and compute_checksum (inside GGML_ASSERT)
+      assert.doesNotMatch(calleeSec, /trace_stats/);
+      assert.doesNotMatch(calleeSec, /dump_allman/);
+      assert.doesNotMatch(calleeSec, /compute_checksum/);
+      assert.match(out, /# filtered-sinks:/);
+      // Execution order: apply_residual -> compute_hash -> log_softmax
+      assert.ok(
+        calleeSec.indexOf('apply_residual') < calleeSec.indexOf('compute_hash') &&
+        calleeSec.indexOf('compute_hash') < calleeSec.indexOf('log_softmax'),
+        `Expected execution order apply_residual -> compute_hash -> log_softmax; got:\n${calleeSec}`
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(tmpState, { recursive: true, force: true });
+    }
+  });
 });

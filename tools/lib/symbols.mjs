@@ -118,11 +118,24 @@ export async function resolveSymbolTargets(root, cfg, item, allFiles, cache) {
 
 const CALLEE_TIER_RANK = { spine: 0, state: 1, obs: 2 };
 
-const OBS_CALLEE_NAME_RE = /^(?:GGML_ASSERT\w*|TORCH_CHECK\w*|TORCH_INTERNAL_ASSERT\w*|AT_ASSERT\w*|DCHECK\w*|CHECK_[A-Z0-9_]+|NVTX_[A-Z0-9_]+|nvtxRange\w*|SPDLOG_[A-Z0-9_]+|LOG_[A-Z0-9_]+|TRACY_[A-Z0-9_]+|log_[a-z0-9_]+|print\w*|dump_debug\w*|record_metric\w*|assert\w*)$/;
+const ASSERT_OUTER_RE = /^(?:GGML_ASSERT\w*|TORCH_CHECK\w*|TORCH_INTERNAL_ASSERT\w*|AT_ASSERT\w*|DCHECK\w*|CHECK_[A-Z0-9_]+|assert\w*)$/;
+const OBS_CALLEE_NAME_RE = /^(?:GGML_ASSERT\w*|TORCH_CHECK\w*|TORCH_INTERNAL_ASSERT\w*|AT_ASSERT\w*|DCHECK\w*|CHECK_[A-Z0-9_]+|NVTX_[A-Z0-9_]+|nvtx_[a-z0-9_]+|nvtxRange\w*|SPDLOG_[A-Z0-9_]+|LOG_[A-Z0-9_]+|TRACY_[A-Z0-9_]+|log_(?:trace|debug|info|warn|warning|error|fatal|msg|event|err|line|metric|stats)\b|print\w*|dump_debug\w*|record_metric\w*|assert\w*)$/;
 const OBS_RECEIVER_RE = /\b(?:logger|logging|console|spdlog|nvtx|wandb|summary_writer)\s*(?:\.|->|::)\s*([A-Za-z_]\w*)\s*\(/i;
 const STATE_CALLEE_NAME_RE = /(?:save|store|stash|append|push|record|archive)_(?:frame|cache|history|snapshot|ring|kv)/i;
 const STATE_RECEIVER_RE = /(?:^|[^A-Za-z0-9_])(?:[A-Za-z_]\w*_)?(?:cache|history|archive|ring|frame_buf|frames|replay)\s*(?:\.|->)\s*([A-Za-z_]\w*)\s*\(/i;
-const GUARD_COND_FLAG_RE = /\b(?:debug|trace|dump|verbose|profile|isEnabledFor|__debug__|kDebug|g_debug|enable_dump)\b|\b[A-Za-z_]\w*\s*%\s*[A-Za-z0-9_]+|&\s*(?:0x[0-9a-f]+|\d+)\s*\)?\s*==\s*0/i;
+const GUARD_COND_FLAG_RE = /(?:^|[^A-Za-z0-9])(?:debug|trace|dump|verbose|profile|isEnabledFor|__debug__|kDebug|g_debug|enable_dump)(?:$|[^A-Za-z0-9])|\b[A-Za-z_]\w*\s*%\s*[A-Za-z0-9_]+|&\s*(?:0x[0-9a-f]+|\d+)\s*\)?\s*==\s*0/i;
+
+function findClosingParenOnLine(line, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < line.length; i++) {
+    if (line[i] === '(') depth++;
+    else if (line[i] === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
 
 function scanCalleeGuardLines(rawLines, codeLines, startLine, endLine) {
   const preprocDebugLines = new Set();
@@ -159,17 +172,41 @@ function scanCalleeGuardLines(rawLines, codeLines, startLine, endLine) {
 
   // 2. Scan guarded `if` blocks (debug/trace/dump/periodic or early-abort error blocks) within sym span
   const linesSrc = (Array.isArray(codeLines) && codeLines.length >= endLine) ? codeLines : rawLines;
-  for (let ln = Math.max(1, startLine); ln <= Math.min(linesSrc.length, endLine); ln++) {
+  const maxLn = Math.min(linesSrc.length, endLine);
+  for (let ln = Math.max(1, startLine); ln <= maxLn; ln++) {
     const raw = linesSrc[ln - 1] || '';
     const trimmed = raw.trim();
-    if (!/^(?:else\s+)?if\b/.test(trimmed)) continue;
-    const isFlagOrPeriodic = GUARD_COND_FLAG_RE.test(trimmed);
+    const ifHdrM = trimmed.match(/^(?:else\s+)?if\b/);
+    if (!ifHdrM) continue;
 
-    // Collect block lines for this `if` (brace-delimited or Python-indented)
+    // Determine condition text and what follows closing `)` (C-family) or `:` (Python)
+    const isPyColon = trimmed.endsWith(':') && !trimmed.includes('{');
+    let condText = trimmed;
+    let afterParen = '';
+    const openP = trimmed.indexOf('(', ifHdrM[0].length);
+    if (!isPyColon && openP >= 0) {
+      const closeP = findClosingParenOnLine(trimmed, openP);
+      if (closeP > openP) {
+        condText = trimmed.slice(openP + 1, closeP);
+        afterParen = trimmed.slice(closeP + 1).trim();
+      }
+    }
+    const isFlagOrPeriodic = GUARD_COND_FLAG_RE.test(condText);
+
     const blockLines = [];
-    if (trimmed.includes('{')) {
+    let markSelfLine = false;
+
+    if (isPyColon) {
+      const baseIndent = raw.search(/\S/);
+      for (let j = ln + 1; j <= maxLn; j++) {
+        const s = linesSrc[j - 1] || '';
+        if (!s.trim()) continue;
+        if (s.search(/\S/) <= baseIndent) break;
+        blockLines.push(j);
+      }
+    } else if (afterParen.startsWith('{') || (!afterParen && trimmed.includes('{'))) {
       let depth = 0;
-      for (let j = ln; j <= Math.min(linesSrc.length, endLine); j++) {
+      for (let j = ln; j <= maxLn; j++) {
         const s = linesSrc[j - 1] || '';
         for (const ch of s) {
           if (ch === '{') depth++;
@@ -178,29 +215,66 @@ function scanCalleeGuardLines(rawLines, codeLines, startLine, endLine) {
         blockLines.push(j);
         if (depth <= 0 && j >= ln) break;
       }
-    } else if (trimmed.endsWith(':')) {
-      const baseIndent = raw.search(/\S/);
-      for (let j = ln + 1; j <= Math.min(linesSrc.length, endLine); j++) {
-        const s = linesSrc[j - 1] || '';
-        if (!s.trim()) continue;
-        if (s.search(/\S/) <= baseIndent) break;
-        blockLines.push(j);
+      markSelfLine = true;
+    } else if (afterParen.length > 0) {
+      // Single-line braceless `if (cond) stmt;` -> guard ONLY line `ln`, NEVER `ln + 1`
+      blockLines.push(ln);
+      markSelfLine = true;
+    } else {
+      // Nothing after `)` on line `ln`: check for Allman-style `{` on next non-empty line vs 2-line braceless `if`
+      let nextLn = ln + 1;
+      while (nextLn <= maxLn && !(linesSrc[nextLn - 1] || '').trim()) nextLn++;
+      if (nextLn <= maxLn) {
+        const nextTrim = (linesSrc[nextLn - 1] || '').trim();
+        if (nextTrim.startsWith('{')) {
+          let depth = 0;
+          for (let j = nextLn; j <= maxLn; j++) {
+            const s = linesSrc[j - 1] || '';
+            for (const ch of s) {
+              if (ch === '{') depth++;
+              else if (ch === '}') depth--;
+            }
+            blockLines.push(j);
+            if (depth <= 0) break;
+          }
+        } else {
+          blockLines.push(nextLn);
+        }
       }
-    } else if (ln + 1 <= endLine) {
-      // Single-line statement `if (cond)\n  stmt;`
-      blockLines.push(ln, ln + 1);
     }
 
     const blockText = blockLines.map(j => (linesSrc[j - 1] || '').trim()).join(' ');
     const isEarlyAbort = /\b(?:return\b|throw\b|raise\b|abort\s*\(|exit\s*\(|sys\.exit\s*\()/.test(blockText) && blockLines.length <= 8;
     if (isFlagOrPeriodic || isEarlyAbort) {
       for (const bl of blockLines) {
-        if (bl !== ln || trimmed.includes('{')) guardedBlockLines.add(bl);
+        if (bl !== ln || markSelfLine) guardedBlockLines.add(bl);
       }
     }
   }
 
   return { preprocDebugLines, guardedBlockLines };
+}
+
+function isInsideAssertionContext(code, before, callName) {
+  if (/^assert\b/.test(code)) return true;
+  // Walk backwards across `before` to find any unclosed enclosing call name (e.g. `GGML_ASSERT(compute_checksum(f) > 0)`)
+  let depth = 0;
+  for (let i = before.length - 1; i >= 0; i--) {
+    const ch = before[i];
+    if (ch === ')') depth++;
+    else if (ch === '(') {
+      if (depth > 0) {
+        depth--;
+      } else {
+        const head = before.slice(0, i).trimEnd();
+        const nm = head.match(/([A-Za-z_]\w*)$/);
+        if (nm && nm[1] !== callName && ASSERT_OUTER_RE.test(nm[1])) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 function classifyCalleeSite(callName, lnText, lnNo, { preprocDebugLines, guardedBlockLines }) {
@@ -210,7 +284,16 @@ function classifyCalleeSite(callName, lnText, lnNo, { preprocDebugLines, guarded
   // Check if call return value is consumed (assigned, accumulated, returned/yielded, or passed into non-obs outer call)
   const callIdx = code.search(new RegExp(`\\b${esc}\\s*(?:<[^;{}()]*>)?\\s*(?:<<<|\\()`));
   const before = callIdx > 0 ? code.slice(0, callIdx) : '';
-  const isAssignedOrReturned = /(?:[^=!<>]=[^=]|return\b|yield\b|\+=|-=|\*=|\/=)/.test(before);
+  const beforeTrim = before.trim();
+
+  // Calls nested inside assertion arguments (`GGML_ASSERT(fn() > 0)`, `TORCH_CHECK(...)`, `assert fn() > 0`) are obs sinks
+  if (isInsideAssertionContext(code, before, callName)) {
+    return 'obs';
+  }
+
+  const isAssignedOrReturned =
+    /(?:^|[^=!<>])=$/.test(beforeTrim) ||
+    /(?:[^=!<>]=[^=]|return\b|yield\b|\+=|-=|\*=|\/=)/.test(before);
   let passedToNonObsOuter = false;
   if (callIdx > 0 && !isAssignedOrReturned) {
     const outerM = before.match(/\b([A-Za-z_]\w*)\s*\([^()]*$/);
@@ -220,18 +303,17 @@ function classifyCalleeSite(callName, lnText, lnNo, { preprocDebugLines, guarded
   }
   const returnUsed = isAssignedOrReturned || passedToNonObsOuter;
 
-  // Tier 3 (obs): observability/assert/logging/profiler macro or receiver, OR void call inside debug/guarded block
-  const obsRecvM = code.match(OBS_RECEIVER_RE);
-  const isObsByReceiver = Boolean(obsRecvM && obsRecvM[1] === callName);
-  if (OBS_CALLEE_NAME_RE.test(callName) || isObsByReceiver) {
-    return 'obs';
-  }
-  if (!returnUsed && (preprocDebugLines.has(lnNo) || guardedBlockLines.has(lnNo))) {
-    return 'obs';
-  }
-
-  // Tier 2 (state): standalone void call storing/accumulating frames, cache, history, ring, snapshots
+  // Never classify a value-producing call on the compute spine (`returnUsed === true`) as an `'obs'` sink
   if (!returnUsed) {
+    const obsRecvM = code.match(OBS_RECEIVER_RE);
+    const isObsByReceiver = Boolean(obsRecvM && obsRecvM[1] === callName);
+    if (OBS_CALLEE_NAME_RE.test(callName) || isObsByReceiver) {
+      return 'obs';
+    }
+    if (preprocDebugLines.has(lnNo) || guardedBlockLines.has(lnNo)) {
+      return 'obs';
+    }
+    // Tier 2 (state): standalone void call storing/accumulating frames, cache, history, ring, snapshots
     const stateRecvM = code.match(STATE_RECEIVER_RE);
     const isStateByReceiver = Boolean(stateRecvM && stateRecvM[1] === callName);
     if (STATE_CALLEE_NAME_RE.test(callName) || isStateByReceiver) {
@@ -241,6 +323,14 @@ function classifyCalleeSite(callName, lnText, lnNo, { preprocDebugLines, guarded
 
   // Tier 1 (spine): compute / dataflow route
   return 'spine';
+}
+
+function isForwardProtoSymbol(root, def) {
+  if (!def || !def.sym || def.sym.end_line !== def.sym.line) return false;
+  const txt = readText(root, def.rel);
+  if (!txt) return false;
+  const ln = (txt.split(/\r?\n/)[def.sym.line - 1] || '').trim();
+  return !ln.includes('{') && ln.endsWith(';');
 }
 
 export async function resolveAstCallees(root, cfg, defRel, sym, fileAnalysis, allFiles, cache, maxCallees, options = {}) {
@@ -307,9 +397,14 @@ export async function resolveAstCallees(root, cfg, defRel, sym, fileAnalysis, al
     addSyms(rel, entry.symbols);
   }
 
-  // Order spine -> state (in execution order) BEFORE applying the 14-symbol cross-file cap
+  // Order spine -> state (in execution order) BEFORE applying the 14-symbol cross-file cap.
+  // Also treat a name as unresolved if `byName` only holds 1-line C/C++ forward prototypes.
+  const hasRealDef = (name) => {
+    const arr = byName.get(name);
+    return Array.isArray(arr) && arr.some(d => !isForwardProtoSymbol(root, d));
+  };
   const unresolved = activeMeta
-    .filter(m => !byName.has(m.name))
+    .filter(m => !hasRealDef(m.name))
     .slice(0, 14)
     .map(m => m.name);
 
@@ -330,8 +425,11 @@ export async function resolveAstCallees(root, cfg, defRel, sym, fileAnalysis, al
   let exactCount = 0;
   let ambigCount = 0;
   for (const m of activeMeta) {
-    const defs = byName.get(m.name);
-    if (!defs || !defs.length) continue;
+    const rawDefs = byName.get(m.name);
+    if (!rawDefs || !rawDefs.length) continue;
+    // Prefer real definitions over 1-line C/C++ forward/header prototypes so prototypes don't inflate `(ambiguous 2)`
+    const realDefs = rawDefs.filter(d => !isForwardProtoSymbol(root, d));
+    const defs = realDefs.length > 0 ? realDefs : rawDefs;
     const roleTag = m.tier === 'state'
       ? '  [state/cache]'
       : (m.tier === 'obs' && includeSinkCallees ? '  [obs]' : '');
