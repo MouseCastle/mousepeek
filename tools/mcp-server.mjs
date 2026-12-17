@@ -60,6 +60,7 @@ export const MCP_TOOLS = [
         targets: { type: 'array', items: { type: 'string' }, description: 'Symbols or `file::symbol` targets (e.g. `AuthService::refresh`)' },
         maxCallers: { type: 'number', description: 'Max 1-hop callers per target (0 to skip)' },
         maxCallees: { type: 'number', description: 'Max 1-hop callees per target (0 to skip)' },
+        includeSinkCallees: { type: 'boolean', description: 'Include observability/logging/assert Tier-3 callees (default false)' },
         bodyLines: { type: 'number', description: 'Max body lines per target' }
       },
       required: ['targets']
@@ -186,6 +187,7 @@ export async function callMcpTool(name, rawArgs = {}, { defaultRoot = process.cw
       await cmdPeek(root, cfg, targets, {
         maxCallers: args.maxCallers !== undefined && args.maxCallers !== null ? Math.max(0, Math.trunc(Number(args.maxCallers))) : null,
         maxCallees: args.maxCallees !== undefined && args.maxCallees !== null ? Math.max(0, Math.trunc(Number(args.maxCallees))) : null,
+        includeSinkCallees: Boolean(args.includeSinkCallees),
         bodyLines: args.bodyLines !== undefined && args.bodyLines !== null ? Math.max(1, Math.trunc(Number(args.bodyLines))) : null,
         sharedCache
       });

@@ -37,7 +37,7 @@ async function hasNearbyTokenPasteOrXMacro(rel, fileInfo, every, cache) {
   return false;
 }
 
-export async function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bodyLines = null, sharedCache = null } = {}) {
+export async function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bodyLines = null, includeSinkCallees = false, sharedCache = null } = {}) {
   if (!targets.length) die('Pass at least one symbol to peek (`symbol` or `file::symbol`).');
   if (targets.length > MAX_PEEK_TARGETS) {
     die(`peek accepts at most ${MAX_PEEK_TARGETS} targets per call, got ${targets.length}. Narrow candidates and retry.`);
@@ -153,8 +153,8 @@ export async function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallee
       }
 
       const callees = effCallees > 0
-        ? await resolveAstCallees(root, cfg, rel, sym, fileInfo, every, cache, effCallees)
-        : { shown: [], hidden: 0, exactCount: 0, ambigCount: 0 };
+        ? await resolveAstCallees(root, cfg, rel, sym, fileInfo, every, cache, effCallees, { includeSinkCallees })
+        : { shown: [], hidden: 0, exactCount: 0, ambigCount: 0, filteredObsCount: 0 };
       let calleesExtraHidden = 0;
       if (callees.shown.length) {
         const calleeHeader = '\n### 1-hop callees (AST project calls)';
@@ -168,6 +168,9 @@ export async function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallee
           pushLine(calleeHeader);
           for (const ln of calleeSliced.kept) pushLine(ln);
         }
+      }
+      if (effCallees > 0 && callees.filteredObsCount > 0 && !includeSinkCallees) {
+        pushLine(`# filtered-sinks: ${callees.filteredObsCount} logging/assert calls hidden (pass --all-callees to include)`);
       }
       if (effCallees > 0) {
         const bodyCodeSlice = Array.isArray(fileInfo.codeLines)

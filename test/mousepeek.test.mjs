@@ -793,4 +793,83 @@ describe('Indirect dispatch, FFI/macro registration & dynamic callees (v0.4.0)',
       fs.rmSync(tmpState, { recursive: true, force: true });
     }
   });
+
+  it('v0.5.0 3-tier callees: protects 14-symbol cap from 12 obs sinks, lists compute spine in execution order, tags [state/cache], and restores [obs] with --all-callees', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-v05-tier-'));
+    const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-v05-st-'));
+    try {
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      // Project observability helpers (so they resolve if NOT filtered!)
+      fs.writeFileSync(path.join(dir, 'src', 'obs.cpp'), [
+        'void TORCH_CHECK(bool ok) { (void)ok; }',
+        'void LOG_DEBUG(const char* msg) { (void)msg; }',
+        'void NVTX_RANGE(const char* name) { (void)name; }',
+        ''
+      ].join('\n'));
+      // 4 compute kernels (deliberately reverse-alphabetical names to verify execution order, NOT alphabetical!)
+      fs.writeFileSync(path.join(dir, 'src', 'kernels.cpp'), [
+        'float zeta_embed(float x) { return x + 1.0f; }',
+        'float mu_rmsnorm(float x) { return x * 0.5f; }',
+        'float beta_matmul(float x) { return x * 2.0f; }',
+        'float alpha_softmax(float x) { return x; }',
+        ''
+      ].join('\n'));
+      // Frame retention helper
+      fs.writeFileSync(path.join(dir, 'src', 'ring.cpp'), [
+        'void save_frame_to_ring(float frame) { (void)frame; }',
+        ''
+      ].join('\n'));
+      // Orchestrator starting with 12 obs calls, then retention call, then 4 compute kernels
+      fs.writeFileSync(path.join(dir, 'src', 'step.cpp'), [
+        'float run_inference_step(float input, bool ok) {',
+        '  NVTX_RANGE("step");',
+        '  TORCH_CHECK(ok);',
+        '  TORCH_CHECK(ok);',
+        '  TORCH_CHECK(ok);',
+        '  TORCH_CHECK(ok);',
+        '  LOG_DEBUG("s1");',
+        '  LOG_DEBUG("s2");',
+        '  LOG_DEBUG("s3");',
+        '  LOG_DEBUG("s4");',
+        '  NVTX_RANGE("inner1");',
+        '  NVTX_RANGE("inner2");',
+        '  LOG_DEBUG("s5");',
+        '  float h1 = zeta_embed(input);',
+        '  save_frame_to_ring(h1);',
+        '  float h2 = mu_rmsnorm(h1);',
+        '  float h3 = beta_matmul(h2);',
+        '  return alpha_softmax(h3);',
+        '}',
+        ''
+      ].join('\n'));
+
+      const defOut = runCli(['peek', 'run_inference_step', '--root', dir], { MOUSEPEEK_STATE_DIR: tmpState });
+      assert.match(defOut, /# filtered-sinks: 12 logging\/assert calls hidden \(pass --all-callees to include\)/);
+      assert.doesNotMatch(defOut, /TORCH_CHECK\s+\(src\/obs\.cpp/);
+      assert.doesNotMatch(defOut, /LOG_DEBUG\s+\(src\/obs\.cpp/);
+      assert.doesNotMatch(defOut, /NVTX_RANGE\s+\(src\/obs\.cpp/);
+
+      // All 4 compute kernels MUST appear in execution order (zeta -> mu -> beta -> alpha), followed by [state/cache]
+      const calleeSection = defOut.split('### 1-hop callees')[1].split('# filtered-sinks:')[0];
+      const idxZeta = calleeSection.indexOf('zeta_embed');
+      const idxMu = calleeSection.indexOf('mu_rmsnorm');
+      const idxBeta = calleeSection.indexOf('beta_matmul');
+      const idxAlpha = calleeSection.indexOf('alpha_softmax');
+      const idxRing = calleeSection.indexOf('save_frame_to_ring');
+      assert.ok(idxZeta >= 0 && idxMu > idxZeta && idxBeta > idxMu && idxAlpha > idxBeta,
+        `Compute callees must be listed in execution order (zeta -> mu -> beta -> alpha); got:\n${calleeSection}`);
+      assert.ok(idxRing > idxAlpha, `Retention helper save_frame_to_ring must appear AFTER compute spine callees; got:\n${calleeSection}`);
+      assert.match(calleeSection, /save_frame_to_ring[^\n]*\[state\/cache\]/);
+
+      // --all-callees restores Tier-3 [obs] callees and omits # filtered-sinks footer
+      const allOut = runCli(['peek', 'run_inference_step', '--all-callees', '--root', dir], { MOUSEPEEK_STATE_DIR: tmpState });
+      assert.doesNotMatch(allOut, /# filtered-sinks:/);
+      assert.match(allOut, /TORCH_CHECK[^\n]*\[obs\]/);
+      assert.match(allOut, /LOG_DEBUG[^\n]*\[obs\]/);
+      assert.match(allOut, /NVTX_RANGE[^\n]*\[obs\]/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(tmpState, { recursive: true, force: true });
+    }
+  });
 });

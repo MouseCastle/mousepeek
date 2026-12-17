@@ -8,7 +8,7 @@
  *   mousepeek find skeleton [--root DIR] [--session ID] [--no-inline] FILE...
  *   mousepeek find body [--root DIR] [--session ID] TARGET...
  *   mousepeek find limits [--root DIR] [--session ID]
- *   mousepeek peek [--root DIR] [--callers N|--no-callers] [--callees N|--no-callees] [--body-lines N] TARGET...
+ *   mousepeek peek [--root DIR] [--callers N|--no-callers] [--callees N|--no-callees] [--all-callees] [--body-lines N] TARGET...
  *   mousepeek refs [--root DIR] [--path|-p DIR|FILE] [--exclude|-x SUBSTR] [--code-only] [--no-tests|--product-only] [--and] [--regex|-E] [-C|-A|-B N] [-l|--files] [-c|--count] [--defs] [--subclasses BASE] [--kind KINDS] [--limit N] [--substring] [-i|--ignore-case] [WORD...]
  *   mousepeek changed [--root DIR] [--base-ref REF] [--callers N|--no-impact] [--product-only] [--path|-p DIR|FILE] [--exclude|-x SUBSTR]
  *   mousepeek mcp [--root DIR]
@@ -34,7 +34,7 @@ function usage() {
     '  mousepeek find skeleton [--root DIR] [--session ID] [--no-inline] FILE...',
     '  mousepeek find body [--root DIR] [--session ID] TARGET...',
     '  mousepeek find limits [--root DIR] [--session ID]',
-    '  mousepeek peek [--root DIR] [--callers N|--no-callers] [--callees N|--no-callees] [--body-lines N] TARGET...',
+    '  mousepeek peek [--root DIR] [--callers N|--no-callers] [--callees N|--no-callees] [--all-callees] [--body-lines N] TARGET...',
     '  mousepeek refs [--root DIR] [--path|-p DIR|FILE] [--exclude|-x SUBSTR] [--code-only] [--no-tests|--product-only] [--and] [--regex|-E] [-C|-A|-B N] [-l|--files] [-c|--count] [--defs] [--subclasses BASE] [--kind KINDS] [--limit N] [--substring] [-i] [WORD...]',
     '  mousepeek changed [--root DIR] [--base-ref REF] [--callers N|--no-impact] [--product-only] [--path|-p DIR|FILE] [--exclude|-x SUBSTR]',
     '  mousepeek mcp [--root DIR]'
@@ -54,6 +54,7 @@ function parseCli(argv) {
     limit: 80,
     maxCallers: null,
     maxCallees: null,
+    includeSinkCallees: false,
     bodyLines: null,
     noInline: false,
     substring: false,
@@ -89,6 +90,7 @@ function parseCli(argv) {
     else if (a === '--callees' && i + 1 < argv.length) opts.maxCallees = parseNonNegInt(argv[++i], 12);
     else if (a === '--no-callers') opts.maxCallers = 0;
     else if (a === '--no-callees') opts.maxCallees = 0;
+    else if (a === '--all-callees') opts.includeSinkCallees = true;
     else if (a === '--body-lines' && i + 1 < argv.length) opts.bodyLines = Math.max(1, parseNonNegInt(argv[++i], BODY_LINES));
     else if (a === '--no-inline') opts.noInline = true;
     else if (a === '--substring') opts.substring = true;

@@ -116,23 +116,183 @@ export async function resolveSymbolTargets(root, cfg, item, allFiles, cache) {
   return { scoped: false, label: item, matches, prefilterSkipped: Math.max(0, candidates.length - toParse.length) };
 }
 
-export async function resolveAstCallees(root, cfg, defRel, sym, fileAnalysis, allFiles, cache, maxCallees) {
-  const rawCalls = (fileAnalysis.calls || []).filter(c => c.line >= sym.line && c.line <= sym.end_line);
-  const uniqueNames = [];
-  const seen = new Set();
-  for (const c of rawCalls) {
-    if (!c.name || c.name === sym.name || c.name.length < 3 || CALL_IGNORE.has(c.name) || seen.has(c.name)) continue;
-    seen.add(c.name);
-    uniqueNames.push(c.name);
-  }
-  if (!uniqueNames.length) {
-    return { shown: [], hidden: 0, exactCount: 0, ambigCount: 0 };
+const CALLEE_TIER_RANK = { spine: 0, state: 1, obs: 2 };
+
+const OBS_CALLEE_NAME_RE = /^(?:GGML_ASSERT\w*|TORCH_CHECK\w*|TORCH_INTERNAL_ASSERT\w*|AT_ASSERT\w*|DCHECK\w*|CHECK_[A-Z0-9_]+|NVTX_[A-Z0-9_]+|nvtxRange\w*|SPDLOG_[A-Z0-9_]+|LOG_[A-Z0-9_]+|TRACY_[A-Z0-9_]+|log_[a-z0-9_]+|print\w*|dump_debug\w*|record_metric\w*|assert\w*)$/;
+const OBS_RECEIVER_RE = /\b(?:logger|logging|console|spdlog|nvtx|wandb|summary_writer)\s*(?:\.|->|::)\s*([A-Za-z_]\w*)\s*\(/i;
+const STATE_CALLEE_NAME_RE = /(?:save|store|stash|append|push|record|archive)_(?:frame|cache|history|snapshot|ring|kv)/i;
+const STATE_RECEIVER_RE = /(?:^|[^A-Za-z0-9_])(?:[A-Za-z_]\w*_)?(?:cache|history|archive|ring|frame_buf|frames|replay)\s*(?:\.|->)\s*([A-Za-z_]\w*)\s*\(/i;
+const GUARD_COND_FLAG_RE = /\b(?:debug|trace|dump|verbose|profile|isEnabledFor|__debug__|kDebug|g_debug|enable_dump)\b|\b[A-Za-z_]\w*\s*%\s*[A-Za-z0-9_]+|&\s*(?:0x[0-9a-f]+|\d+)\s*\)?\s*==\s*0/i;
+
+function scanCalleeGuardLines(rawLines, codeLines, startLine, endLine) {
+  const preprocDebugLines = new Set();
+  const guardedBlockLines = new Set();
+
+  // 1. Pre-scan preprocessor debug guards (#ifdef DEBUG, #if defined(DEBUG), #ifndef NDEBUG, #if 0)
+  const pStack = [];
+  for (let ln = Math.max(1, startLine); ln <= Math.min(rawLines.length, endLine); ln++) {
+    const t = (rawLines[ln - 1] || '').trim();
+    if (t.startsWith('#')) {
+      if (/^#\s*ifdef\s+DEBUG\b/.test(t) ||
+          /^#\s*if\s+defined\s*\(\s*DEBUG\s*\)/.test(t) ||
+          /^#\s*ifndef\s+NDEBUG\b/.test(t) ||
+          /^#\s*if\s+!\s*defined\s*\(\s*NDEBUG\s*\)/.test(t) ||
+          /^#\s*if\s+0\b/.test(t)) {
+        pStack.push(true);
+        continue;
+      }
+      if (/^#\s*(?:if|ifdef|ifndef)\b/.test(t)) {
+        pStack.push(false);
+        continue;
+      }
+      if (/^#\s*else\b/.test(t)) {
+        if (pStack.length > 0) pStack[pStack.length - 1] = !pStack[pStack.length - 1];
+        continue;
+      }
+      if (/^#\s*endif\b/.test(t)) {
+        if (pStack.length > 0) pStack.pop();
+        continue;
+      }
+    }
+    if (pStack.some(Boolean)) preprocDebugLines.add(ln);
   }
 
+  // 2. Scan guarded `if` blocks (debug/trace/dump/periodic or early-abort error blocks) within sym span
+  const linesSrc = (Array.isArray(codeLines) && codeLines.length >= endLine) ? codeLines : rawLines;
+  for (let ln = Math.max(1, startLine); ln <= Math.min(linesSrc.length, endLine); ln++) {
+    const raw = linesSrc[ln - 1] || '';
+    const trimmed = raw.trim();
+    if (!/^(?:else\s+)?if\b/.test(trimmed)) continue;
+    const isFlagOrPeriodic = GUARD_COND_FLAG_RE.test(trimmed);
+
+    // Collect block lines for this `if` (brace-delimited or Python-indented)
+    const blockLines = [];
+    if (trimmed.includes('{')) {
+      let depth = 0;
+      for (let j = ln; j <= Math.min(linesSrc.length, endLine); j++) {
+        const s = linesSrc[j - 1] || '';
+        for (const ch of s) {
+          if (ch === '{') depth++;
+          else if (ch === '}') depth--;
+        }
+        blockLines.push(j);
+        if (depth <= 0 && j >= ln) break;
+      }
+    } else if (trimmed.endsWith(':')) {
+      const baseIndent = raw.search(/\S/);
+      for (let j = ln + 1; j <= Math.min(linesSrc.length, endLine); j++) {
+        const s = linesSrc[j - 1] || '';
+        if (!s.trim()) continue;
+        if (s.search(/\S/) <= baseIndent) break;
+        blockLines.push(j);
+      }
+    } else if (ln + 1 <= endLine) {
+      // Single-line statement `if (cond)\n  stmt;`
+      blockLines.push(ln, ln + 1);
+    }
+
+    const blockText = blockLines.map(j => (linesSrc[j - 1] || '').trim()).join(' ');
+    const isEarlyAbort = /\b(?:return\b|throw\b|raise\b|abort\s*\(|exit\s*\(|sys\.exit\s*\()/.test(blockText) && blockLines.length <= 8;
+    if (isFlagOrPeriodic || isEarlyAbort) {
+      for (const bl of blockLines) {
+        if (bl !== ln || trimmed.includes('{')) guardedBlockLines.add(bl);
+      }
+    }
+  }
+
+  return { preprocDebugLines, guardedBlockLines };
+}
+
+function classifyCalleeSite(callName, lnText, lnNo, { preprocDebugLines, guardedBlockLines }) {
+  const esc = escapeRegExp(callName);
+  const code = String(lnText || '').trim();
+
+  // Check if call return value is consumed (assigned, accumulated, returned/yielded, or passed into non-obs outer call)
+  const callIdx = code.search(new RegExp(`\\b${esc}\\s*(?:<[^;{}()]*>)?\\s*(?:<<<|\\()`));
+  const before = callIdx > 0 ? code.slice(0, callIdx) : '';
+  const isAssignedOrReturned = /(?:[^=!<>]=[^=]|return\b|yield\b|\+=|-=|\*=|\/=)/.test(before);
+  let passedToNonObsOuter = false;
+  if (callIdx > 0 && !isAssignedOrReturned) {
+    const outerM = before.match(/\b([A-Za-z_]\w*)\s*\([^()]*$/);
+    if (outerM && !OBS_CALLEE_NAME_RE.test(outerM[1]) && !OBS_RECEIVER_RE.test(before)) {
+      passedToNonObsOuter = true;
+    }
+  }
+  const returnUsed = isAssignedOrReturned || passedToNonObsOuter;
+
+  // Tier 3 (obs): observability/assert/logging/profiler macro or receiver, OR void call inside debug/guarded block
+  const obsRecvM = code.match(OBS_RECEIVER_RE);
+  const isObsByReceiver = Boolean(obsRecvM && obsRecvM[1] === callName);
+  if (OBS_CALLEE_NAME_RE.test(callName) || isObsByReceiver) {
+    return 'obs';
+  }
+  if (!returnUsed && (preprocDebugLines.has(lnNo) || guardedBlockLines.has(lnNo))) {
+    return 'obs';
+  }
+
+  // Tier 2 (state): standalone void call storing/accumulating frames, cache, history, ring, snapshots
+  if (!returnUsed) {
+    const stateRecvM = code.match(STATE_RECEIVER_RE);
+    const isStateByReceiver = Boolean(stateRecvM && stateRecvM[1] === callName);
+    if (STATE_CALLEE_NAME_RE.test(callName) || isStateByReceiver) {
+      return 'state';
+    }
+  }
+
+  // Tier 1 (spine): compute / dataflow route
+  return 'spine';
+}
+
+export async function resolveAstCallees(root, cfg, defRel, sym, fileAnalysis, allFiles, cache, maxCallees, options = {}) {
+  const { includeSinkCallees = false } = options;
+  const rawCalls = (fileAnalysis.calls || []).filter(c => c.line >= sym.line && c.line <= sym.end_line);
+  const rawText = readText(root, defRel) || '';
+  const rawLines = rawText.split(/\r?\n/);
+  const codeLines = Array.isArray(fileAnalysis.codeLines) ? fileAnalysis.codeLines : rawLines;
+  const guards = scanCalleeGuardLines(rawLines, codeLines, sym.line, sym.end_line);
+
+  const metaByName = new Map();
+  for (const c of rawCalls) {
+    if (!c.name || c.name === sym.name || c.name.length < 3 || CALL_IGNORE.has(c.name)) continue;
+    const lnText = codeLines[c.line - 1] || rawLines[c.line - 1] || '';
+    const tier = classifyCalleeSite(c.name, lnText, c.line, guards);
+    const tierRank = CALLEE_TIER_RANK[tier];
+    const prev = metaByName.get(c.name);
+    if (!prev) {
+      metaByName.set(c.name, {
+        name: c.name,
+        tier,
+        tierRank,
+        firstCallLine: c.line,
+        callCount: 1
+      });
+    } else {
+      prev.callCount++;
+      if (c.line < prev.firstCallLine) prev.firstCallLine = c.line;
+      if (tierRank < prev.tierRank) {
+        prev.tier = tier;
+        prev.tierRank = tierRank;
+      }
+    }
+  }
+
+  const allMeta = [...metaByName.values()];
+  const filteredObsCount = allMeta
+    .filter(m => m.tier === 'obs')
+    .reduce((acc, m) => acc + m.callCount, 0);
+
+  const activeMeta = (includeSinkCallees ? allMeta : allMeta.filter(m => m.tier !== 'obs'))
+    .sort((a, b) => a.tierRank - b.tierRank || a.firstCallLine - b.firstCallLine);
+
+  if (!activeMeta.length) {
+    return { shown: [], hidden: 0, exactCount: 0, ambigCount: 0, filteredObsCount };
+  }
+
+  const activeNameSet = new Set(activeMeta.map(m => m.name));
   const byName = new Map();
   const addSyms = (rel, syms) => {
     for (const s of syms) {
-      if (!seen.has(s.name)) continue;
+      if (!activeNameSet.has(s.name)) continue;
       if (!byName.has(s.name)) byName.set(s.name, []);
       const arr = byName.get(s.name);
       if (!arr.some(x => x.rel === rel && x.sym.line === s.line && x.sym.qualname === s.qualname)) {
@@ -147,7 +307,12 @@ export async function resolveAstCallees(root, cfg, defRel, sym, fileAnalysis, al
     addSyms(rel, entry.symbols);
   }
 
-  const unresolved = uniqueNames.filter(n => !byName.has(n)).slice(0, 14);
+  // Order spine -> state (in execution order) BEFORE applying the 14-symbol cross-file cap
+  const unresolved = activeMeta
+    .filter(m => !byName.has(m.name))
+    .slice(0, 14)
+    .map(m => m.name);
+
   if (unresolved.length) {
     const codeFiles = allFiles.filter(isCodeFile);
     const hitFiles = prefilterFiles(root, codeFiles, unresolved, { wordBoundary: true, ignoreCase: false, andMode: false });
@@ -164,26 +329,44 @@ export async function resolveAstCallees(root, cfg, defRel, sym, fileAnalysis, al
   const resolved = [];
   let exactCount = 0;
   let ambigCount = 0;
-  for (const name of uniqueNames) {
-    const defs = byName.get(name);
+  for (const m of activeMeta) {
+    const defs = byName.get(m.name);
     if (!defs || !defs.length) continue;
+    const roleTag = m.tier === 'state'
+      ? '  [state/cache]'
+      : (m.tier === 'obs' && includeSinkCallees ? '  [obs]' : '');
     if (defs.length === 1) {
       exactCount++;
-      resolved.push({ exact: true, line: `  ${defs[0].sym.qualname}  (${defs[0].rel}:${defs[0].sym.line})` });
+      resolved.push({
+        tierRank: m.tierRank,
+        firstCallLine: m.firstCallLine,
+        exact: true,
+        line: `  ${defs[0].sym.qualname}  (${defs[0].rel}:${defs[0].sym.line})${roleTag}`
+      });
     } else {
       ambigCount++;
       const preview = defs.slice(0, 2).map(d => `${d.rel}:${d.sym.line}`).join(', ');
       const more = defs.length > 2 ? ` +${defs.length - 2}` : '';
-      resolved.push({ exact: false, line: `  ${name}  (ambiguous ${defs.length}: ${preview}${more})` });
+      resolved.push({
+        tierRank: m.tierRank,
+        firstCallLine: m.firstCallLine,
+        exact: false,
+        line: `  ${m.name}  (ambiguous ${defs.length}: ${preview}${more})${roleTag}`
+      });
     }
   }
 
-  resolved.sort((a, b) => Number(b.exact) - Number(a.exact) || a.line.localeCompare(b.line));
+  resolved.sort((a, b) =>
+    a.tierRank - b.tierRank ||
+    Number(b.exact) - Number(a.exact) ||
+    a.firstCallLine - b.firstCallLine
+  );
   return {
     shown: resolved.slice(0, maxCallees).map(r => r.line),
     hidden: Math.max(0, resolved.length - maxCallees),
     exactCount,
-    ambigCount
+    ambigCount,
+    filteredObsCount
   };
 }
 
