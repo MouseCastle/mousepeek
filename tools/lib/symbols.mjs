@@ -220,6 +220,127 @@ export function balanceByBucket(items, limit) {
   return out;
 }
 
+const DYNAMIC_DISPATCH_IGNORE_METHODS = new Set([
+  'push_back', 'emplace_back', 'pop_back', 'begin', 'end', 'cbegin', 'cend', 'rbegin', 'rend',
+  'size', 'length', 'empty', 'clear', 'resize', 'reserve', 'capacity', 'data', 'c_str', 'str',
+  'find', 'count', 'contains', 'insert', 'emplace', 'erase', 'at', 'front', 'back', 'get', 'set',
+  'reset', 'release', 'swap', 'lock', 'unlock', 'try_lock', 'wait', 'notify_one', 'notify_all',
+  'push', 'pop', 'top', 'append', 'substr', 'compare', 'close', 'flush', 'eof', 'good', 'fail'
+]);
+
+const DISPATCH_RECEIVER_RE = /^(?:traits|vtable|vtbl|ops|op_table|dispatch|impl|backend|hooks|callbacks|handlers|fn_table|funcs|kernel_ops|device_ops|driver|ctx|engine|tbl|table)/i;
+const DISPATCH_MEMBER_RE = /(?:dot|mul|gemm|gemv|mat|run|exec|call|apply|dispatch|eval|step|forward|backward|kernel|op|fn|func|cb|callback|handler|invoke|process|compute|decode|encode|quant|dequant|norm|attn|proj)/i;
+
+/**
+ * Classify whether a non-definition line referencing `symName` is a direct call or an
+ * indirect runtime registration / FFI binding / table entry / callback reference.
+ */
+export function classifyCallerUsage(lnText, cleanedText, symName) {
+  const esc = escapeRegExp(symName);
+  const directRe = new RegExp(`\\b${esc}\\s*(?:<[^;{}()]*>)?\\s*\\(`);
+  const codeView = cleanedText || lnText || '';
+  if (directRe.test(codeView)) {
+    return { kind: 'direct', tag: null };
+  }
+
+  const raw = lnText || '';
+  if (/\bm\.def\s*\(|\bPYBIND11_|\bTORCH_LIBRARY(?:_IMPL|_FRAGMENT)?\b|\bnapi_|#\[pyfunction\]|\bextern\s+"C"/.test(raw)) {
+    return { kind: 'indirect', tag: '[ffi-bind]' };
+  }
+  const macroRegRe = new RegExp(`\\b[A-Z][A-Z0-9_]{2,}\\s*\\([^;]*\\b${esc}\\b`);
+  if (macroRegRe.test(raw)) {
+    return { kind: 'indirect', tag: '[macro-reg]' };
+  }
+  const desigInitRe = new RegExp(`\\.[A-Za-z_]\\w*\\s*=\\s*&?(?:[\\w:]+::)?${esc}\\b`);
+  const mapAssignRe = new RegExp(`\\[\\s*['"][^'"]+['"]\\s*\\]\\s*=\\s*(?:[\\w.]+\\.)?${esc}\\b`);
+  const dictValRe = new RegExp(`['"][^'"]+['"]\\s*:\\s*(?:[\\w.]+\\.)?${esc}\\b`);
+  const addrOfRe = new RegExp(`&\\s*(?:[\\w:]+::)?${esc}\\b`);
+  const braceInitRe = new RegExp(`[{,]\\s*&?(?:[\\w:]+::)?${esc}\\s*[,}]`);
+  if (desigInitRe.test(raw) || mapAssignRe.test(raw) || dictValRe.test(raw) || addrOfRe.test(raw) || braceInitRe.test(raw)) {
+    return { kind: 'indirect', tag: '[table-ref]' };
+  }
+  return { kind: 'indirect', tag: '[ref]' };
+}
+
+/**
+ * Scan a symbol's body for runtime-indirect / dynamic dispatch calls that static AST
+ * 1-hop callees cannot resolve to a fixed definition.
+ */
+export function detectDynamicDispatchCalls(bodyLines, codeLinesSlice, langKey, exactCount = 0) {
+  const scanLines = Array.isArray(codeLinesSlice) && codeLinesSlice.length === bodyLines.length
+    ? codeLinesSlice
+    : bodyLines;
+  const found = [];
+  const seen = new Set();
+  const add = (expr) => {
+    const norm = String(expr || '').replace(/\s+/g, ' ').trim();
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    found.push(norm);
+  };
+
+  const isCpp = langKey === 'cpp' || langKey === 'c';
+  const isPyJs = langKey === 'python' || langKey === 'javascript' || langKey === 'typescript' || langKey === 'tsx';
+  const isRustGo = langKey === 'rust' || langKey === 'go';
+
+  for (let i = 0; i < scanLines.length && found.length < 3; i++) {
+    const ln = scanLines[i] || '';
+    if (!ln.trim()) continue;
+
+    if (isCpp) {
+      let m;
+      // 1. Explicit function-pointer deref call: `(*fn_ptr)(...)`
+      const fpRe = /\(\s*\*\s*([A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)*)\s*\)\s*\(/g;
+      while ((m = fpRe.exec(ln)) !== null) {
+        add(`(*${m[1]})`);
+        if (found.length >= 3) break;
+      }
+      // 2. Indexed table/array member call: `ops[i].run(...)`, `table[t]->vec_dot(...)`
+      const tblRe = /\b([A-Za-z_]\w*\s*\[[^\]\n]+\]\s*(?:\.|->)\s*[A-Za-z_]\w*)\s*\(/g;
+      while (found.length < 3 && (m = tblRe.exec(ln)) !== null) {
+        add(m[1].replace(/\s*([.\->]+)\s*/g, '$1'));
+      }
+      // 3. Struct/traits/vtable pointer member call: `traits->vec_dot(...)`
+      const ptrMemRe = /\b([A-Za-z_]\w*)->([A-Za-z_]\w*)\s*\(/g;
+      while (found.length < 3 && (m = ptrMemRe.exec(ln)) !== null) {
+        const [, recv, mem] = m;
+        if (recv === 'this' || CALL_IGNORE.has(mem) || DYNAMIC_DISPATCH_IGNORE_METHODS.has(mem)) continue;
+        if (DISPATCH_RECEIVER_RE.test(recv) || DISPATCH_MEMBER_RE.test(mem)) {
+          add(`${recv}->${mem}`);
+        }
+      }
+      // 4. PyTorch ATen stub dispatch: `add_stub(device_type, ...)`
+      const stubRe = /\b([A-Za-z_]\w*_stub)\s*\(/g;
+      while (found.length < 3 && (m = stubRe.exec(ln)) !== null) {
+        add(m[1]);
+      }
+    } else if (isPyJs) {
+      let m;
+      const getAttrRe = /\bgetattr\s*\(([^)\n]+)\)\s*\(/g;
+      while ((m = getAttrRe.exec(ln)) !== null) {
+        add(`getattr(${m[1].trim()})`);
+        if (found.length >= 3) break;
+      }
+      const idxCallRe = /\b([A-Za-z_]\w*\s*\[[^\]\n]+\])\s*\(/g;
+      while (found.length < 3 && (m = idxCallRe.exec(ln)) !== null) {
+        add(m[1]);
+      }
+    } else if (isRustGo && exactCount === 0) {
+      let m;
+      const fieldCallRe = /\(\s*(self\.[A-Za-z_]\w*)\s*\)\s*\(/g;
+      while ((m = fieldCallRe.exec(ln)) !== null) {
+        add(`(${m[1]})`);
+        if (found.length >= 3) break;
+      }
+      const dynRe = /\b(dyn\s+[A-Za-z_]\w*)/g;
+      while (found.length < 3 && (m = dynRe.exec(ln)) !== null) {
+        add(m[1]);
+      }
+    }
+  }
+  return found.slice(0, 3);
+}
+
 export async function collectTargetedAstCallers(
   root,
   allFiles,
@@ -304,7 +425,7 @@ export async function collectTargetedAstCallers(
     if (!rawHits.length) continue;
 
     const bKey = dirBucket(rel);
-    let hitLines = rawHits;
+    let hitLines = rawHits.map(([lnNo, lnText]) => [lnNo, lnText, lnText]);
     let fileSyms = null;
 
     if (hasAst && astParsedFiles < astFileCap) {
@@ -312,25 +433,27 @@ export async function collectTargetedAstCallers(
       const info = await cache.get(rel, { includeCodeLines: true });
       fileSyms = info.symbols;
       if (info.codeLines) {
-        hitLines = rawHits.filter(([lnNo]) => {
-          const cleaned = info.codeLines[lnNo - 1];
-          return cleaned && codeRe.test(cleaned);
-        });
+        hitLines = rawHits
+          .map(([lnNo, lnText]) => [lnNo, lnText, info.codeLines[lnNo - 1] || ''])
+          .filter(([, , cleaned]) => cleaned && codeRe.test(cleaned));
       }
     }
     if (!hitLines.length) continue;
 
     const bucketArr = cls === 'doc' ? docCallers : cls === 'test' ? testCallers : productCallers;
-    for (const [lnNo, lnText] of hitLines) {
+    for (const [lnNo, lnText, cleaned] of hitLines) {
       totalHits++;
       const owner = fileSyms ? (enclosingSymbol(fileSyms, lnNo) || '(top-level)') : '(lexical)';
-      const key = dedupeByOwner ? `${rel}::${owner}` : `${rel}:${lnNo}`;
+      const usage = hasAst ? classifyCallerUsage(lnText, cleaned, sym.name) : { kind: 'direct', tag: null };
+      const isTopLevelIndirect = usage.kind === 'indirect' && owner === '(top-level)';
+      const key = (dedupeByOwner && !isTopLevelIndirect) ? `${rel}::${owner}` : `${rel}:${lnNo}`;
       if (seen.has(key)) continue;
       seen.add(key);
       let snippet = lnText.trim();
       if (snippet.length > 90) snippet = `${snippet.slice(0, 89)}…`;
-      const row = `  ${rel}:${lnNo}  [${owner}]  ${snippet}`;
-      bucketArr.push({ bucket: bKey, row });
+      const tagCol = usage.tag ? `  ${usage.tag}` : '';
+      const row = `  ${rel}:${lnNo}  [${owner}]${tagCol}  ${snippet}`;
+      bucketArr.push({ bucket: bKey, row, kind: usage.kind, tag: usage.tag });
       if (cls !== 'doc' && cls !== 'test') {
         bucketCounts.set(bKey, (bucketCounts.get(bKey) || 0) + 1);
       }
@@ -342,7 +465,14 @@ export async function collectTargetedAstCallers(
   const pickedTest = balanceByBucket(testCallers, remAfterProd);
   const remAfterTest = Math.max(0, remAfterProd - pickedTest.length);
   const pickedDoc = docCallers.slice(0, remAfterTest);
-  const shown = [...pickedProd, ...pickedTest, ...pickedDoc].map(x => x.row);
+  const allPicked = [...pickedProd, ...pickedTest, ...pickedDoc];
+  const shown = allPicked.map(x => x.row);
+  const indirectShown = allPicked.filter(x => x.kind === 'indirect').map(x => x.row);
+  const allItems = [...productCallers, ...testCallers, ...docCallers];
+  const directCount = allItems.filter(x => x.kind === 'direct').length;
+  const indirectCount = allItems.filter(x => x.kind === 'indirect').length;
+  const productDirectCount = productCallers.filter(x => x.kind === 'direct').length;
+  const productIndirectCount = productCallers.filter(x => x.kind === 'indirect').length;
   const uniqueTotal = productCallers.length + testCallers.length + docCallers.length;
   const topBuckets = [...bucketCounts.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -350,10 +480,15 @@ export async function collectTargetedAstCallers(
 
   return {
     shown,
+    indirectShown,
     uniqueTotal,
     productCount: productCallers.length,
     testCount: testCallers.length,
     docCount: docCallers.length,
+    directCount,
+    indirectCount,
+    productDirectCount,
+    productIndirectCount,
     topBuckets,
     hidden: Math.max(0, uniqueTotal - shown.length),
     totalHits

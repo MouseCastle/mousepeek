@@ -225,12 +225,21 @@ export async function analyzeFile(relPath, text, { includeCodeLines = false } = 
 
     symbols.sort((a, b) => a.line - b.line || (b.end_line - b.line) - (a.end_line - a.line));
     const codeLines = includeCodeLines ? maskSkipSpans(text.split(/\r?\n/), skipSpans) : null;
+    const isCppLang = langKey === 'cpp' || langKey === 'c';
+    const hasTokenPaste = isCppLang && /^\s*#\s*define\b[^\n]*[A-Za-z0-9_]\s*##\s*[A-Za-z0-9_]/m.test(text);
+    const hasXMacro = isCppLang && /^\s*#\s*include\s*["<][^">]+\.(?:inc|def)[">]/m.test(text);
 
     return {
       symbols,
       calls,
       imports,
-      uncertainty: { errors, macros, hasError: Boolean(tree.rootNode.hasError) },
+      uncertainty: {
+        errors,
+        macros,
+        hasError: Boolean(tree.rootNode.hasError),
+        ...(hasTokenPaste ? { hasTokenPaste: true } : {}),
+        ...(hasXMacro ? { hasXMacro: true } : {})
+      },
       skipSpans,
       codeLines
     };

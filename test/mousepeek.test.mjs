@@ -599,3 +599,125 @@ describe('Offline 4-way BypassGuard analyzer', () => {
     assert.equal(res.counts.AGENT_HABIT, 2);
   });
 });
+
+describe('Indirect dispatch, FFI/macro registration & dynamic callees (v0.4.0)', () => {
+  it('C/C++ function-pointer table & macro registration do not collapse under (top-level) and report indirect 2', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-v04-cpp-'));
+    const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-v04-st-'));
+    try {
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'src', 'quants.cpp'), [
+        'float vec_dot_q4_K(const float* a, const float* b, int n) {',
+        '  float s = 0.0f;',
+        '  for (int i = 0; i < n; ++i) s += a[i] * b[i];',
+        '  return s;',
+        '}',
+        ''
+      ].join('\n'));
+      fs.writeFileSync(path.join(dir, 'src', 'registry.cpp'), [
+        'struct traits_t { float (*vec_dot)(const float*, const float*, int); };',
+        'static const traits_t table[] = { { .vec_dot = vec_dot_q4_K } };',
+        'REGISTER_DISPATCH(dot_stub, &vec_dot_q4_K);',
+        ''
+      ].join('\n'));
+
+      const out = runCli(['peek', 'vec_dot_q4_K', '--root', dir], { MOUSEPEEK_STATE_DIR: tmpState });
+      assert.match(out, /### Indirect registrations & bindings \(runtime-dispatched\)/);
+      assert.match(out, /\[table-ref\]/);
+      assert.match(out, /\[macro-reg\]/);
+      assert.match(out, /callers product 2 \(direct 0, indirect 2\)/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(tmpState, { recursive: true, force: true });
+    }
+  });
+
+  it('Python registry & Pybind11 FFI bindings surface as [table-ref] and [ffi-bind] in both peek and changed', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-v04-ffi-'));
+    const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-v04-st2-'));
+    try {
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      const pyOp = path.join(dir, 'src', 'rms.py');
+      fs.writeFileSync(pyOp, [
+        'def rms_forward(x, eps=1e-5):',
+        '    return x * eps',
+        '',
+        'OPS = {}',
+        'OPS["rms"] = rms_forward',
+        ''
+      ].join('\n'));
+      fs.writeFileSync(path.join(dir, 'src', 'bindings.cpp'), [
+        'void bind_ops(py::module_& m) {',
+        '  m.def("rms_forward", &rms_forward);',
+        '}',
+        ''
+      ].join('\n'));
+
+      // Initialize git repo and commit baseline, then edit rms_forward to test `changed`
+      execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+
+      const peekOut = runCli(['peek', 'rms_forward', '--root', dir], { MOUSEPEEK_STATE_DIR: tmpState });
+      assert.match(peekOut, /\[table-ref\]/);
+      assert.match(peekOut, /\[ffi-bind\]/);
+      assert.match(peekOut, /callers product 2 \(direct 0, indirect 2\)/);
+
+      // Edit rms_forward body and run `mousepeek changed`
+      fs.writeFileSync(pyOp, [
+        'def rms_forward(x, eps=1e-6):',
+        '    return (x + 1.0) * eps',
+        '',
+        'OPS = {}',
+        'OPS["rms"] = rms_forward',
+        ''
+      ].join('\n'));
+      const changedOut = runCli(['changed', '--root', dir], { MOUSEPEEK_STATE_DIR: tmpState });
+      assert.match(changedOut, /\[table-ref\]/);
+      assert.match(changedOut, /\[ffi-bind\]/);
+      assert.match(changedOut, /indirect 2/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(tmpState, { recursive: true, force: true });
+    }
+  });
+
+  it('emits outbound # dynamic-callees for traits->vec_dot / REGISTRY[op] and ## token-paste 0-caller uncertainty guard', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-v04-dyn-'));
+    const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'mousepeek-v04-st3-'));
+    try {
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'src', 'dispatch.cpp'), [
+        '#define CALL_OP(x) op_##x()',
+        '',
+        'float forward_mul_mat(const traits_t* traits, const float* a, const float* b, int n) {',
+        '  return traits->vec_dot(a, b, n);',
+        '}',
+        '',
+        'int op_add() {',
+        '  return 42;',
+        '}',
+        ''
+      ].join('\n'));
+      fs.writeFileSync(path.join(dir, 'src', 'py_dispatch.py'), [
+        'def dispatch_op(REGISTRY, op, x):',
+        '    return REGISTRY[op](x)',
+        ''
+      ].join('\n'));
+
+      const cppDyn = runCli(['peek', 'forward_mul_mat', '--root', dir], { MOUSEPEEK_STATE_DIR: tmpState });
+      assert.match(cppDyn, /# dynamic-callees:.*traits->vec_dot/);
+
+      const pyDyn = runCli(['peek', 'dispatch_op', '--root', dir], { MOUSEPEEK_STATE_DIR: tmpState });
+      assert.match(pyDyn, /# dynamic-callees:.*REGISTRY\[op\]/);
+
+      const pasteWarn = runCli(['peek', 'op_add', '--root', dir], { MOUSEPEEK_STATE_DIR: tmpState });
+      assert.match(pasteWarn, /# uncertainty: 0 static callers, but token-pasting\/X-macro patterns/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(tmpState, { recursive: true, force: true });
+    }
+  });
+});

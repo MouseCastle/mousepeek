@@ -219,8 +219,11 @@ export async function cmdChanged(root, cfg, baseRef, opts = {}) {
         block.push(...sliced.kept);
         const totalHidden = callers.hidden + sliced.hidden;
         const hiddenTag = totalHidden > 0 ? `, +${totalHidden} hidden` : '';
+        const prodBreakdown = callers.indirectCount > 0
+          ? ` (direct ${callers.productDirectCount}, indirect ${callers.productIndirectCount})`
+          : '';
         block.push(
-          `# summary: callers product ${callers.productCount} / test ${callers.testCount} / docs ${callers.docCount} (lexical ${callers.totalHits} lines${hiddenTag}) | full check: refs ${target.sym.name}`
+          `# summary: callers product ${callers.productCount}${prodBreakdown} / test ${callers.testCount} / docs ${callers.docCount} (lexical ${callers.totalHits} lines${hiddenTag}) | full check: refs ${target.sym.name}`
         );
       } else {
         block.push(`# summary: no lexical callers found (double-check dynamic refs: refs ${target.sym.name})`);

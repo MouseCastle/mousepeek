@@ -15,7 +15,8 @@ Apply when splitting large classes or modules across files, decomposing responsi
    - Touched only by one cohesive group -> **top candidate to extract together with its state**
    - Scattered across multiple files -> shared state requiring an explicit interface boundary first
 3. **Separate public entrypoints from internals**: Check external callers of public symbols with `refs` first, then migrate internals incrementally.
-4. **Report structural smells out-of-scope**: If you spot circular dependencies, overly wide shared state, or oversized files outside the requested task, do not silently rename or touch unrelated files—report them separately as out-of-scope signals.
+4. **Guard indirect & dynamic dispatch before deleting or changing signatures**: Never treat `direct 0` as dead code without checking `indirect` registrations (`[table-ref]`, `[macro-reg]`, `[ffi-bind]`), `# dynamic-callees`, and `##`/X-macro `# uncertainty:` warnings in `peek` / `changed`.
+5. **Report structural smells out-of-scope**: If you spot circular dependencies, overly wide shared state, or oversized files outside the requested task, do not silently rename or touch unrelated files—report them separately as out-of-scope signals.
 
 ## 3. Optional Project Excludes
 

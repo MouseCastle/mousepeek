@@ -156,7 +156,7 @@ export function resolveQueriesDir() {
  * and all `queries/*.scm` so any extractor, macro-masker, or query change auto-invalidates caches.
  */
 export function computeCacheSchemaVersion() {
-  const h = crypto.createHash('sha1').update('v6');
+  const h = crypto.createHash('sha1').update('v7');
   try {
     const astFacade = path.join(TOOLS_DIR, '_ast.mjs');
     if (fs.existsSync(astFacade)) h.update(fs.readFileSync(astFacade));
@@ -178,7 +178,7 @@ export function computeCacheSchemaVersion() {
       break;
     }
   } catch { /* fallback to base version */ }
-  return `6-${h.digest('hex').slice(0, 10)}`;
+  return `7-${h.digest('hex').slice(0, 10)}`;
 }
 
 export const CACHE_SCHEMA_VERSION = computeCacheSchemaVersion();

@@ -1,10 +1,12 @@
+import path from 'path';
 import {
   BODY_LINES,
   CLASS_OUTLINE_HEAD_LINES,
   CLASS_OUTLINE_MAX_MEMBERS,
   CLASS_OUTLINE_THRESHOLD,
   MAX_PEEK_TARGETS,
-  PEEK_MAX_CHARS
+  PEEK_MAX_CHARS,
+  langKeyForFile
 } from '../constants.mjs';
 import { collectFiles, readText } from '../config-fs.mjs';
 import { LazyAstCache } from '../cache-state.mjs';
@@ -17,9 +19,23 @@ import {
 } from '../format.mjs';
 import {
   collectTargetedAstCallers,
+  detectDynamicDispatchCalls,
   resolveAstCallees,
   resolveSymbolTargets
 } from '../symbols.mjs';
+
+const CPP_HEADER_EXT_RE = /\.(?:h|hpp|hh|hxx|cuh|inl)$/i;
+
+async function hasNearbyTokenPasteOrXMacro(rel, fileInfo, every, cache) {
+  if (fileInfo?.uncertainty?.hasTokenPaste || fileInfo?.uncertainty?.hasXMacro) return true;
+  const dir = path.posix.dirname(rel);
+  const siblings = every.filter(f => f !== rel && path.posix.dirname(f) === dir && CPP_HEADER_EXT_RE.test(f)).slice(0, 4);
+  for (const sib of siblings) {
+    const si = await cache.get(sib);
+    if (si?.uncertainty?.hasTokenPaste || si?.uncertainty?.hasXMacro) return true;
+  }
+  return false;
+}
 
 export async function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallees = null, bodyLines = null, sharedCache = null } = {}) {
   if (!targets.length) die('Pass at least one symbol to peek (`symbol` or `file::symbol`).');
@@ -102,7 +118,8 @@ export async function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallee
       const baseTag = Array.isArray(sym.bases) && sym.bases.length ? ` : ${sym.bases.join(', ')}` : '';
       pushLine(`\n## ${sym.qualname}  ${rel}:${sym.line}-${sym.end_line}  [${sym.kind}${baseTag}]${declNote}`);
 
-      const fileInfo = await cache.get(rel);
+      const fileInfo = await cache.get(rel, { includeCodeLines: true });
+      const langKey = langKeyForFile(rel);
       const fileSyms = fileInfo.symbols || [];
       const childMembers = (sym.kind === 'class' || sym.kind === 'struct')
         ? fileSyms.filter(s => s.qualname.startsWith(`${sym.qualname}::`) && s.line > sym.line && s.end_line <= sym.end_line)
@@ -152,6 +169,15 @@ export async function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallee
           for (const ln of calleeSliced.kept) pushLine(ln);
         }
       }
+      if (effCallees > 0) {
+        const bodyCodeSlice = Array.isArray(fileInfo.codeLines)
+          ? fileInfo.codeLines.slice(sym.line - 1, sym.end_line)
+          : null;
+        const dynCallees = detectDynamicDispatchCalls(bodySlice, bodyCodeSlice, langKey, callees.exactCount);
+        if (dynCallees.length > 0) {
+          pushLine(`# dynamic-callees: dispatches via runtime lookup/pointer (e.g. ${dynCallees.join(', ')})`);
+        }
+      }
 
       const imports = fileInfo.imports || [];
       if (imports.length && n <= 2 && targetBudget - usedChars > 350) {
@@ -172,7 +198,9 @@ export async function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallee
         } else {
           const callers = await collectTargetedAstCallers(root, every, cache, rel, sym, effCallers, cfg.classify.test);
           const callersBudget = Math.max(0, targetBudget - usedChars - 220);
-          const callerHeader = '\n### 1-hop callers (product-first | deduplicated refs)';
+          const callerHeader = callers.directCount === 0 && callers.indirectShown.length > 0
+            ? '\n### Indirect registrations & bindings (runtime-dispatched)'
+            : '\n### 1-hop callers (product-first | deduplicated refs)';
           const callerSliced = sliceByCharBudget(callers.shown, callersBudget, {
             minItems: callersBudget < 200 ? 0 : 2,
             initialChars: callerHeader.length + 1
@@ -183,14 +211,22 @@ export async function cmdPeek(root, cfg, targets, { maxCallers = null, maxCallee
           }
           const hiddenCallers = callers.uniqueTotal - callerSliced.kept.length;
           const moreCallers = hiddenCallers > 0 ? `, +${hiddenCallers} hidden` : '';
+          const prodBreakdown = callers.indirectCount > 0
+            ? ` (direct ${callers.productDirectCount}, indirect ${callers.productIndirectCount})`
+            : '';
           pushLine(
-            `\n# summary: callers product ${callers.productCount} / test ${callers.testCount} / docs ${callers.docCount} ` +
+            `\n# summary: callers product ${callers.productCount}${prodBreakdown} / test ${callers.testCount} / docs ${callers.docCount} ` +
             `(lexical ${callers.totalHits} lines${moreCallers}) | ${calleesSummary} | ` +
             `full lexical check: refs ${sym.name}`
           );
           if (hiddenCallers > 0 && callers.topBuckets.length >= 2) {
             const dist = callers.topBuckets.map(([b, cnt]) => `${b}(${cnt})`).join(', ');
             pushLine(`# callers distribution (top ${callers.topBuckets.length} product dirs): ${dist}`);
+          }
+          if ((langKey === 'cpp' || langKey === 'c') && callers.productCount === 0 && callers.testCount === 0) {
+            if (await hasNearbyTokenPasteOrXMacro(rel, fileInfo, every, cache)) {
+              pushLine('# uncertainty: 0 static callers, but token-pasting/X-macro patterns (## / .def) exist — verify macro-expanded call sites before removing.');
+            }
           }
         }
       }
